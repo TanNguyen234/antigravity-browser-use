@@ -17,6 +17,9 @@
     <img src="https://img.shields.io/badge/snapshots-~80%25%20fewer%20tokens-10B981.svg" alt="80 percent fewer tokens" />
     <img src="https://img.shields.io/badge/dependencies-0%20npm-0EA5E9.svg" alt="Zero npm dependencies" />
   </p>
+  <p>
+    <img src="assets/banner.png" alt="antigravity-browser-use overview banner" width="100%" />
+  </p>
 </div>
 
 ---

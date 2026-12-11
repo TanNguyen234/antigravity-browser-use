@@ -17,6 +17,9 @@
     <img src="https://img.shields.io/badge/snapshots-~80%25%20ít%20token%20hơn-10B981.svg" alt="Tiết kiệm ~80% token" />
     <img src="https://img.shields.io/badge/dependencies-0%20npm-0EA5E9.svg" alt="0 dependency npm" />
   </p>
+  <p>
+    <img src="assets/banner.png" alt="Banner giới thiệu antigravity-browser-use" width="100%" />
+  </p>
 </div>
 
 ---
