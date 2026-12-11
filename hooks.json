@@ -1,0 +1,28 @@
+{
+  "browser-use-safety-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_browser-use_.*|mcp_cua-browser_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/pre-tool-use.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_browser-use_.*|mcp_cua-browser_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/post-tool-use.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

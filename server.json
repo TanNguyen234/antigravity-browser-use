@@ -1,0 +1,11 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.TanNguyen234/antigravity-browser-use",
+  "title": "Antigravity Browser Use (Real Chrome CDP Cua Wrapper)",
+  "description": "Real-Chrome CDP MCP wrapper and Antigravity plugin for cua-driver featuring a 21-tool browser allowlist, auto semantic_v2 snapshot compaction, tab-scoped Win32 focus border, and 3-tier URL/domain safety gates.",
+  "repository": {
+    "url": "https://github.com/TanNguyen234/antigravity-browser-use",
+    "source": "github"
+  },
+  "version": "1.0.0"
+}

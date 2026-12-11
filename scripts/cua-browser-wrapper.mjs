@@ -1,0 +1,931 @@
+// Browser-scoped MCP stdio wrapper for cua-driver:
+// 1. Cross-platform cua-driver discovery (AGY_CUA_BIN -> PATH -> OS default locations).
+// 2. Exposes only the 21 browser-scoped tools (63 -> 21, 67% smaller tool list) & trims verbose descriptions.
+// 3. Auto-injects snapshot_format="semantic_v2" for get_browser_state snapshot calls.
+// 4. Compacts structuredContent (priority metadata first, prunes nameless generic noise, ~75-85% fewer tokens).
+// 5. Drives the tab-scoped Win32 Style-A glass border overlay (auto-compiled on Windows via csc.exe; graceful no-op on macOS/Linux).
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const OVERLAY_CS_PATH = path.join(__dirname, 'overlay', 'agy-border-overlay.cs');
+const PREBUILT_OVERLAY_EXE = path.join(__dirname, 'overlay', 'agy-border-overlay.exe');
+
+const borderEnabled = !['false', '0', 'off'].includes(String(process.env.AGY_BORDER_ENABLED || 'true').toLowerCase());
+const borderColor = process.env.AGY_BORDER_COLOR || '#06B6D4';
+const borderColorEnd = process.env.AGY_BORDER_COLOR_END || '#6366F1';
+const borderBadge = process.env.AGY_BORDER_BADGE || 'true';
+const borderBadgePos = process.env.AGY_BORDER_BADGE_POS || 'bottom-right';
+const borderFgOnly = process.env.AGY_BORDER_FOREGROUND_ONLY || 'false';
+const baseLabel = (process.env.AGY_BORDER_LABEL || 'Antigravity · Chrome').trim() || 'Antigravity · Chrome';
+const idleMs = Math.max(500, parseInt(process.env.AGY_BORDER_IDLE_MS || '3500', 10) || 3500);
+const compactTools = !['false', '0', 'off'].includes(String(process.env.AGY_COMPACT_TOOLS || 'true').toLowerCase());
+const scMaxChars = Math.max(2000, parseInt(process.env.AGY_SC_MAX_CHARS || '12000', 10) || 12000);
+
+function resolveCuaBin() {
+  if (process.env.AGY_CUA_BIN && process.env.AGY_CUA_BIN.trim()) {
+    return process.env.AGY_CUA_BIN.trim();
+  }
+  const exeName = process.platform === 'win32' ? 'cua-driver.exe' : 'cua-driver';
+  const pathEnv = process.env.PATH || '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, exeName);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  const home = os.homedir();
+  const candidates = process.platform === 'win32'
+    ? [
+        path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Programs', 'Cua', 'cua-driver', 'bin', 'cua-driver.exe'),
+        path.join(home, '.local', 'bin', 'cua-driver.exe'),
+      ]
+    : [
+        path.join(home, '.local', 'bin', 'cua-driver'),
+        '/opt/homebrew/bin/cua-driver',
+        '/usr/local/bin/cua-driver',
+      ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return '';
+}
+
+function findWindowsCsc() {
+  if (process.platform !== 'win32') return '';
+  const winDir = process.env.WINDIR || 'C:\\Windows';
+  const candidates = [
+    path.join(winDir, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    path.join(winDir, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return '';
+}
+
+let cachedOverlayExePath = null;
+let overlayCompileAttempted = false;
+let overlayCompileInFlight = false;
+
+function getCachedOverlayExePath() {
+  if (cachedOverlayExePath) return cachedOverlayExePath;
+  if (!fs.existsSync(OVERLAY_CS_PATH)) return '';
+  const src = fs.readFileSync(OVERLAY_CS_PATH);
+  const hash = crypto.createHash('sha256').update(src).digest('hex').slice(0, 12);
+  const baseDir = process.env.PLUGIN_DATA && process.env.PLUGIN_DATA.trim()
+    ? path.join(process.env.PLUGIN_DATA.trim(), 'overlay-cache')
+    : path.join(os.tmpdir(), 'agy-border-cache');
+  cachedOverlayExePath = path.join(baseDir, `agy-border-overlay-${hash}.exe`);
+  return cachedOverlayExePath;
+}
+
+function triggerOverlayCompileAsync() {
+  if (overlayCompileAttempted || overlayCompileInFlight || process.platform !== 'win32') return;
+  overlayCompileAttempted = true;
+  const csc = findWindowsCsc();
+  const outExe = getCachedOverlayExePath();
+  if (!csc || !outExe || !fs.existsSync(OVERLAY_CS_PATH)) return;
+
+  try {
+    fs.mkdirSync(path.dirname(outExe), { recursive: true });
+    const tmpExe = `${outExe}.tmp-${process.pid}.exe`;
+    overlayCompileInFlight = true;
+    const compiler = spawn(csc, [
+      '/nologo',
+      '/target:winexe',
+      '/optimize+',
+      '/r:System.Drawing.dll',
+      '/r:System.Windows.Forms.dll',
+      `/out:${tmpExe}`,
+      OVERLAY_CS_PATH,
+    ], { stdio: 'ignore', windowsHide: true });
+    compiler.on('exit', (code) => {
+      overlayCompileInFlight = false;
+      if (code === 0 && fs.existsSync(tmpExe)) {
+        try {
+          if (!fs.existsSync(outExe)) {
+            fs.renameSync(tmpExe, outExe);
+          } else {
+            fs.unlinkSync(tmpExe);
+          }
+        } catch { /* ignore rename race */ }
+      } else {
+        try { if (fs.existsSync(tmpExe)) fs.unlinkSync(tmpExe); } catch { /* ignore */ }
+      }
+    });
+    compiler.on('error', () => { overlayCompileInFlight = false; });
+  } catch {
+    overlayCompileInFlight = false;
+  }
+}
+
+function resolveOverlayBin() {
+  if (process.env.AGY_OVERLAY_BIN && process.env.AGY_OVERLAY_BIN.trim()) {
+    return process.env.AGY_OVERLAY_BIN.trim();
+  }
+  if (process.platform !== 'win32') return '';
+  if (fs.existsSync(PREBUILT_OVERLAY_EXE)) return PREBUILT_OVERLAY_EXE;
+  const cached = getCachedOverlayExePath();
+  if (cached && fs.existsSync(cached)) return cached;
+  triggerOverlayCompileAsync();
+  return '';
+}
+
+function spawnTarget(binPath, args, opts) {
+  if (binPath.toLowerCase().endsWith('.mjs')) {
+    return spawn(process.execPath, [binPath, ...args], opts);
+  }
+  return spawn(binPath, args, opts);
+}
+
+const cuaBin = resolveCuaBin();
+if (!cuaBin) {
+  const hint = process.platform === 'win32'
+    ? 'Install via PowerShell: irm https://cua.ai/driver/install.ps1 | iex'
+    : 'Install via shell: /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"';
+  process.stderr.write(
+    `[antigravity-browser-use] cua-driver executable not found in PATH or default install paths. ${hint} (or set AGY_CUA_BIN).\n`
+  );
+  process.exit(1);
+}
+
+const cuaArgs = process.argv.slice(2);
+const cua = spawnTarget(cuaBin, cuaArgs, {
+  stdio: ['pipe', 'pipe', 'inherit'],
+  windowsHide: true,
+});
+
+let overlay = null;
+let shuttingDown = false;
+
+function ensureOverlay() {
+  if (!borderEnabled || shuttingDown) return null;
+  if (overlay && overlay.exitCode === null && !overlay.killed) {
+    return overlay;
+  }
+  const overlayBin = resolveOverlayBin();
+  if (!overlayBin || !fs.existsSync(overlayBin)) return null;
+  try {
+    overlay = spawnTarget(overlayBin, [], {
+      stdio: ['pipe', 'ignore', 'ignore'],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        AGY_BORDER_COLOR: borderColor,
+        AGY_BORDER_COLOR_END: borderColorEnd,
+        AGY_BORDER_BADGE: borderBadge,
+        AGY_BORDER_BADGE_POS: borderBadgePos,
+        AGY_BORDER_FOREGROUND_ONLY: borderFgOnly,
+        AGY_BORDER_LABEL: baseLabel,
+      },
+    });
+    overlay.on('error', () => { overlay = null; });
+    overlay.on('exit', () => { overlay = null; });
+    if (overlay.stdin) {
+      overlay.stdin.on('error', () => {});
+    }
+    return overlay;
+  } catch {
+    overlay = null;
+    return null;
+  }
+}
+
+function sendOverlay(obj) {
+  if (!borderEnabled) return;
+  const ov = obj.cmd === 'quit' ? overlay : ensureOverlay();
+  if (!ov || !ov.stdin || ov.stdin.destroyed || !ov.stdin.writable) return;
+  try {
+    ov.stdin.write(JSON.stringify(obj) + '\n');
+  } catch { /* never disrupt MCP */ }
+}
+
+const MAX_CACHE = 256;
+function lruSet(map, key, val) {
+  if (key === undefined || key === null || key === '') return;
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= MAX_CACHE) {
+    const firstKey = map.keys().next().value;
+    map.delete(firstKey);
+  }
+  map.set(key, val);
+}
+
+const pendingCalls = new Map();
+const pidToHwnd = new Map();
+const targetIdToHwnd = new Map();
+const tabIdToTitle = new Map();
+const tabIdToActive = new Map();
+let lastBrowserHwnd = 0;
+
+function toPositiveInt(v) {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+}
+
+function isBrowserTool(toolName) {
+  return toolName === 'get_browser_state' || toolName === 'page' || toolName.startsWith('browser_');
+}
+
+const NO_BORDER_TOOLS = new Set([
+  'list_windows', 'health_report', 'check_permissions',
+  'start_session', 'get_session', 'list_sessions',
+]);
+
+// Strict 21-tool allowlist when AGY_COMPACT_TOOLS=true (63 -> 21 browser-focused tools)
+export const ALLOWED_BROWSER_TOOLS = new Set([
+  'list_windows', 'launch_app', 'get_window_state', 'page',
+  'get_browser_state', 'browser_prepare', 'browser_navigate', 'browser_motion_policy',
+  'browser_click', 'browser_type', 'browser_select', 'browser_dialog',
+  'browser_set_input_files', 'browser_download', 'browser_pointer',
+  'start_session', 'get_session', 'list_sessions', 'end_session',
+  'check_permissions', 'health_report',
+]);
+
+function resolveHwndFromArgs(args) {
+  if (!args || typeof args !== 'object') return 0;
+  let hwnd = toPositiveInt(args.window_id) || (args.target ? toPositiveInt(args.target.window_id) : 0);
+  if (!hwnd && typeof args.target_id === 'string') {
+    hwnd = targetIdToHwnd.get(args.target_id) || 0;
+  }
+  if (!hwnd && args.pid) {
+    hwnd = pidToHwnd.get(toPositiveInt(args.pid)) || 0;
+  }
+  return hwnd;
+}
+
+function cleanTabTitle(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 140);
+}
+
+function handleClientMsg(msg) {
+  let mutated = false;
+  if (!msg || typeof msg !== 'object') return mutated;
+
+  if (msg.method === 'tools/list' && msg.id !== undefined && msg.id !== null) {
+    lruSet(pendingCalls, msg.id, { method: 'tools/list', toolName: '', args: {} });
+    return mutated;
+  }
+
+  if (msg.method === 'tools/call' && msg.params && typeof msg.params.name === 'string') {
+    const toolName = msg.params.name;
+    if (!msg.params.arguments || typeof msg.params.arguments !== 'object') {
+      msg.params.arguments = {};
+    }
+    const args = msg.params.arguments;
+
+    // Auto-default semantic_v2 for get_browser_state Snapshot Mode
+    if (toolName === 'get_browser_state' && args.target_id && args.tab_id && !args.snapshot_format) {
+      args.snapshot_format = 'semantic_v2';
+      mutated = true;
+    }
+
+    if (msg.id !== undefined && msg.id !== null) {
+      lruSet(pendingCalls, msg.id, { method: 'tools/call', toolName, args });
+    }
+    if (toolName === 'end_session') {
+      sendOverlay({ cmd: 'hide' });
+      return mutated;
+    }
+    if (NO_BORDER_TOOLS.has(toolName)) return mutated;
+
+    const browser = isBrowserTool(toolName);
+    const tabId = typeof args.tab_id === 'string' ? args.tab_id : '';
+    const expectedTitle = tabId ? (tabIdToTitle.get(tabId) || '') : '';
+
+    // Avoid flashing on wrong tab when acting on a known inactive tab without cached title
+    if (browser && tabId && tabIdToActive.get(tabId) === false && !expectedTitle) {
+      return mutated;
+    }
+
+    let hwnd = resolveHwndFromArgs(args);
+    if (!hwnd && browser) {
+      hwnd = lastBrowserHwnd;
+    }
+    if (hwnd > 0) {
+      sendOverlay({
+        cmd: 'show',
+        hwnd,
+        label: baseLabel,
+        ttlMs: 30000,
+        isBrowser: true,
+        expectedTitle,
+      });
+    } else if (browser) {
+      sendOverlay({
+        cmd: 'show',
+        hwnd: 0,
+        pid: toPositiveInt(args && args.pid),
+        processName: 'chrome',
+        label: baseLabel,
+        ttlMs: 30000,
+        isBrowser: true,
+        expectedTitle,
+      });
+    }
+  }
+  return mutated;
+}
+
+function extractResultText(result) {
+  if (!result || !Array.isArray(result.content)) return '';
+  return result.content
+    .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
+    .map((c) => c.text)
+    .join('\n');
+}
+
+function tryParseJson(str) {
+  if (typeof str !== 'string') return null;
+  const t = str.trim();
+  if (!t.startsWith('{') && !t.startsWith('[')) return null;
+  try {
+    return JSON.parse(t);
+  } catch {
+    return null;
+  }
+}
+
+function indexWindowEntry(win) {
+  if (!win || typeof win !== 'object') return;
+  const hwnd = toPositiveInt(win.window_id);
+  const pid = toPositiveInt(win.pid) || toPositiveInt(win.prepared_pid) || toPositiveInt(win.browser_pid);
+  if (hwnd && pid) {
+    lruSet(pidToHwnd, pid, hwnd);
+  }
+  if (hwnd) {
+    const descriptor = [win.app_name, win.process_name, win.title]
+      .filter((v) => typeof v === 'string' && v.length > 0)
+      .join(' ');
+    if (/chrome|msedge|brave|firefox/i.test(descriptor)) {
+      lastBrowserHwnd = hwnd;
+    }
+  }
+}
+
+function indexTabsFromPayload(obj) {
+  if (!obj || typeof obj !== 'object') return;
+  if (Array.isArray(obj.tabs)) {
+    for (const tab of obj.tabs) {
+      if (!tab || typeof tab !== 'object' || typeof tab.tab_id !== 'string') continue;
+      const title = cleanTabTitle(tab.title);
+      if (title) lruSet(tabIdToTitle, tab.tab_id, title);
+      if (typeof tab.active === 'boolean') lruSet(tabIdToActive, tab.tab_id, tab.active);
+    }
+  }
+  if (typeof obj.tab_id === 'string' && typeof obj.title === 'string') {
+    const title = cleanTabTitle(obj.title);
+    if (title) lruSet(tabIdToTitle, obj.tab_id, title);
+  }
+}
+
+function indexWindowsFromPayload(obj) {
+  if (!obj || typeof obj !== 'object') return;
+  if (Array.isArray(obj)) {
+    for (const item of obj) indexWindowEntry(item);
+    return;
+  }
+  indexWindowEntry(obj);
+  indexTabsFromPayload(obj);
+  if (Array.isArray(obj.windows)) {
+    for (const w of obj.windows) indexWindowEntry(w);
+  }
+  if (obj.window && typeof obj.window === 'object') {
+    indexWindowEntry(obj.window);
+  }
+}
+
+function trimToolDescription(desc) {
+  if (typeof desc !== 'string' || desc.length <= 360) return desc;
+  const cleaned = desc.replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= 360) return cleaned;
+  const sentences = cleaned.split(/(?<=[.!?])\s+/);
+  let out = '';
+  for (const s of sentences) {
+    if (/\bmacOS\b|\bAppleScript\b|\bSpaces\b/i.test(s) && out.length > 60) continue;
+    if (out.length + s.length + 1 <= 360) {
+      out = out ? `${out} ${s}` : s;
+    } else if (!out) {
+      out = s.slice(0, 357) + '...';
+      break;
+    } else {
+      break;
+    }
+  }
+  return out.length > 380 ? out.slice(0, 377) + '...' : out;
+}
+
+function maybeCompactToolsList(msg) {
+  if (!compactTools || !msg || !msg.result || !Array.isArray(msg.result.tools)) return false;
+  const origLen = msg.result.tools.length;
+  const filtered = [];
+  let changed = false;
+  for (const t of msg.result.tools) {
+    if (!t || typeof t !== 'object') continue;
+    if (!ALLOWED_BROWSER_TOOLS.has(t.name)) {
+      changed = true;
+      continue;
+    }
+    const trimmedDesc = trimToolDescription(t.description);
+    if (trimmedDesc !== t.description) {
+      changed = true;
+      filtered.push({ ...t, description: trimmedDesc });
+    } else {
+      filtered.push(t);
+    }
+  }
+  if (changed || filtered.length !== origLen) {
+    msg.result.tools = filtered;
+    return true;
+  }
+  return false;
+}
+
+function handleServerMsg(msg) {
+  if (!msg || typeof msg !== 'object' || msg.id === undefined || msg.id === null) return null;
+  const pending = pendingCalls.get(msg.id);
+  if (!pending) return null;
+  pendingCalls.delete(msg.id);
+
+  if (pending.method === 'tools/list') {
+    return { kind: 'tools/list' };
+  }
+
+  const { toolName, args } = pending;
+  if (toolName === 'end_session') return { kind: 'tools/call', toolName };
+
+  if (msg.error || !msg.result || msg.result.isError) {
+    if (!NO_BORDER_TOOLS.has(toolName)) {
+      sendOverlay({ cmd: 'hide' });
+    }
+    return { kind: 'tools/call', toolName };
+  }
+
+  const sc = msg.result.structuredContent && typeof msg.result.structuredContent === 'object'
+    ? msg.result.structuredContent
+    : null;
+  const txt = extractResultText(msg.result);
+  const parsedTxt = tryParseJson(txt);
+
+  indexWindowsFromPayload(sc);
+  indexWindowsFromPayload(parsedTxt);
+
+  if (NO_BORDER_TOOLS.has(toolName)) return { kind: 'tools/call', toolName };
+
+  let hwnd = resolveHwndFromArgs(args);
+  let pid = toPositiveInt(args && (args.pid || (args.target && args.target.pid)));
+  let tid = '';
+  let tabId = typeof (args && args.tab_id) === 'string' ? args.tab_id : '';
+  let pageTitle = '';
+
+  const collectFromObj = (obj) => {
+    if (!obj || typeof obj !== 'object') return;
+    if (!hwnd) {
+      hwnd = toPositiveInt(obj.window_id) || (obj.window ? toPositiveInt(obj.window.window_id) : 0);
+    }
+    if (!hwnd && Array.isArray(obj.windows) && obj.windows.length >= 1) {
+      hwnd = toPositiveInt(obj.windows[0].window_id) || 0;
+    }
+    if (!pid) {
+      pid = toPositiveInt(obj.pid) || toPositiveInt(obj.prepared_pid) || toPositiveInt(obj.browser_pid)
+        || (obj.window ? toPositiveInt(obj.window.pid) : 0);
+    }
+    if (!pid && Array.isArray(obj.windows) && obj.windows.length >= 1) {
+      pid = toPositiveInt(obj.windows[0].pid) || 0;
+    }
+    if (!tid && typeof obj.target_id === 'string') tid = obj.target_id;
+    if (!tabId && typeof obj.tab_id === 'string') tabId = obj.tab_id;
+    if (!pageTitle && typeof obj.title === 'string') pageTitle = cleanTabTitle(obj.title);
+  };
+
+  collectFromObj(sc);
+  collectFromObj(parsedTxt);
+
+  if (!hwnd) {
+    const mWin = txt.match(/"?window_id"?\s*[=:]\s*(\d+)/) || txt.match(/\[window_id:\s*(\d+)\]/);
+    if (mWin) hwnd = toPositiveInt(mWin[1]);
+  }
+  if (!pid) {
+    const mPid = txt.match(/"?(?:prepared_pid|browser_pid|pid)"?\s*[=:]\s*(\d+)/) || txt.match(/\(pid\s+(\d+)\)/);
+    if (mPid) pid = toPositiveInt(mPid[1]);
+  }
+  if (!tid) {
+    const mTarget = txt.match(/"?target_id"?\s*[=:]\s*"?([a-zA-Z0-9._:-]+)"?/);
+    if (mTarget) tid = mTarget[1];
+  }
+
+  if (tabId && pageTitle) {
+    lruSet(tabIdToTitle, tabId, pageTitle);
+  }
+  const expectedTitle = pageTitle || (tabId ? (tabIdToTitle.get(tabId) || '') : '');
+
+  if (!hwnd && pid) {
+    hwnd = pidToHwnd.get(pid) || 0;
+  }
+  const browser = isBrowserTool(toolName);
+  if (!hwnd && browser) {
+    hwnd = lastBrowserHwnd;
+  }
+  if (hwnd > 0 && browser) {
+    lastBrowserHwnd = hwnd;
+  }
+
+  if (hwnd > 0) {
+    if (tid) lruSet(targetIdToHwnd, tid, hwnd);
+    if (pid) lruSet(pidToHwnd, pid, hwnd);
+    sendOverlay({
+      cmd: 'show',
+      hwnd,
+      label: baseLabel,
+      ttlMs: idleMs,
+      isBrowser: true,
+      expectedTitle,
+    });
+  } else if (pid > 0 || browser) {
+    sendOverlay({
+      cmd: 'show',
+      hwnd: 0,
+      pid: pid || 0,
+      processName: 'chrome',
+      label: baseLabel,
+      ttlMs: idleMs,
+      isBrowser: true,
+      expectedTitle,
+    });
+  }
+  return { kind: 'tools/call', toolName };
+}
+
+const ALWAYS_MIRROR_SC_TOOLS = new Set([
+  'get_browser_state', 'browser_prepare', 'browser_navigate',
+  'browser_dialog', 'browser_download', 'list_sessions', 'get_session',
+  'start_session',
+]);
+
+const HIGH_VALUE_SC_KEYS = [
+  'target_id', 'tab_id', 'tabs', 'refs', 'content_refs', 'outline',
+  'continuation', 'next_call', 'error', 'refusal', 'dialog', 'dialogs',
+  'binding_quality', 'mutation_allowed',
+];
+
+function sanitizeStructuredContent(value, keyHint = '') {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === 'string') {
+    if (value.length === 0) return undefined;
+    if (value.length > 1500 && /image|screenshot|png|base64|data/i.test(keyHint)) {
+      return '[omitted base64]';
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return undefined;
+    const arr = value
+      .map((item) => sanitizeStructuredContent(item, keyHint))
+      .filter((item) => item !== undefined);
+    return arr.length > 0 ? arr : undefined;
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k === 'frame' && v === 'main') continue;
+      const cleaned = sanitizeStructuredContent(v, k);
+      if (cleaned !== undefined) out[k] = cleaned;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+  return value;
+}
+
+function isPreloadNoiseRef(item) {
+  const role = String(item.role || item.node || '').toLowerCase();
+  const label = String(item.name || item.label || '').trim();
+  if (role === 'link' && (/^href=\/\//i.test(label) || /^href=https?:\/\/\S+\.(?:css|js|woff2?|ico|png|svg|webp)(?:\?|$)/i.test(label))) {
+    return true;
+  }
+  return false;
+}
+
+function formatCompactRefLine(item) {
+  if (!item || typeof item !== 'object') return null;
+  if (isPreloadNoiseRef(item)) return null;
+
+  const ref = String(item.ref || item.id || '').trim();
+  const role = String(item.role || item.node || '').trim();
+  const rawName = item.name || item.label || item.text || '';
+  const name = typeof rawName === 'string'
+    ? rawName.replace(/\s+/g, ' ').replace(/\|/g, '/').trim().slice(0, 120)
+    : '';
+  const rawVal = item.value;
+  const val = typeof rawVal === 'string' && rawVal.trim()
+    ? rawVal.replace(/\s+/g, ' ').replace(/\|/g, '/').trim().slice(0, 80)
+    : '';
+  const actions = Array.isArray(item.actions) && item.actions.length > 0
+    ? item.actions.join(',')
+    : '';
+  const visRaw = String(item.visibility || '');
+  const vis = visRaw === 'near_viewport' ? 'near' : visRaw === 'offscreen' ? 'off' : '';
+  const frame = item.frame && item.frame !== 'main' ? `f:${item.frame}` : '';
+
+  const isGeneric = role.toLowerCase() === 'generic' || role.toLowerCase() === 'none' || role === '';
+  if (isGeneric && !name && !val) return null;
+  if (!name && !val && vis === 'off') return null;
+
+  const parts = [ref, role, name, actions, vis, val, frame];
+  while (parts.length > 2 && !parts[parts.length - 1]) parts.pop();
+  return parts.join('|');
+}
+
+function compactRefBucket(items, usedCharsRef, maxChars, reserveFooter) {
+  const kept = [];
+  let prunedNoise = 0;
+  let omittedBudget = 0;
+  for (const item of items) {
+    const line = formatCompactRefLine(item);
+    if (!line) {
+      prunedNoise++;
+      continue;
+    }
+    const lineCost = JSON.stringify(line).length + 2;
+    if (usedCharsRef.value + lineCost + reserveFooter <= maxChars) {
+      kept.push(line);
+      usedCharsRef.value += lineCost;
+    } else {
+      omittedBudget++;
+    }
+  }
+  return { kept, prunedNoise, omittedBudget };
+}
+
+function compactBrowserSnapshot(sc, maxChars) {
+  const out = {};
+  const priorityKeys = [
+    'mode', 'target_id', 'tab_id', 'binding_quality', 'mutation_allowed',
+    'url', 'title', 'snapshot', 'continuation', 'next_call', 'error', 'refusal',
+    'dialog', 'dialogs', 'screenshot', 'window_id', 'pid',
+  ];
+  for (const k of priorityKeys) {
+    if (sc[k] !== undefined && sc[k] !== null && sc[k] !== '') {
+      const cleaned = sanitizeStructuredContent(sc[k], k);
+      if (cleaned !== undefined) out[k] = cleaned;
+    }
+  }
+
+  if (Array.isArray(sc.tabs) && sc.tabs.length > 0) {
+    out.tabs = sc.tabs.map((t) => {
+      if (!t || typeof t !== 'object') return t;
+      const entry = { tab_id: t.tab_id };
+      if (t.title) entry.title = cleanTabTitle(t.title);
+      if (t.url) entry.url = String(t.url).slice(0, 180);
+      if (t.active) entry.active = true;
+      return entry;
+    });
+  }
+
+  if (Array.isArray(sc.outline) && sc.outline.length > 0) {
+    const cleanOutline = [];
+    for (const o of sc.outline) {
+      if (!o || typeof o !== 'object') continue;
+      const line = formatCompactRefLine(o);
+      if (line) cleanOutline.push(line);
+      else if (o.name || o.text || o.heading) {
+        const cleaned = sanitizeStructuredContent(o);
+        if (cleaned) cleanOutline.push(cleaned);
+      }
+      if (cleanOutline.length >= 60) break;
+    }
+    if (cleanOutline.length > 0) out.outline = cleanOutline;
+  }
+
+  const hasRefs = Array.isArray(sc.refs) && sc.refs.length > 0;
+  const hasContentRefs = Array.isArray(sc.content_refs) && sc.content_refs.length > 0;
+  if (hasRefs || hasContentRefs) {
+    out.refs_fmt = 'ref|role|name|actions|vis|val';
+  }
+
+  const usedCharsRef = { value: JSON.stringify(out).length };
+  const reserveFooter = 96;
+
+  if (hasRefs) {
+    const res = compactRefBucket(sc.refs, usedCharsRef, maxChars, reserveFooter);
+    if (res.kept.length > 0) out.refs = res.kept;
+    if (res.prunedNoise > 0) out.refs_pruned_noise = res.prunedNoise;
+    if (res.omittedBudget > 0) out.refs_omitted = res.omittedBudget;
+  }
+
+  if (hasContentRefs) {
+    const res = compactRefBucket(sc.content_refs, usedCharsRef, maxChars, reserveFooter);
+    if (res.kept.length > 0) out.content_refs = res.kept;
+    if (res.prunedNoise > 0) out.content_pruned_noise = res.prunedNoise;
+    if (res.omittedBudget > 0) out.content_omitted = res.omittedBudget;
+  }
+
+  for (const [k, v] of Object.entries(sc)) {
+    if (k in out || k === 'refs' || k === 'content_refs' || k === 'tabs' || k === 'outline') continue;
+    const cleaned = sanitizeStructuredContent(v, k);
+    if (cleaned === undefined) continue;
+    const extraJson = JSON.stringify(cleaned);
+    if (usedCharsRef.value + extraJson.length + k.length + 10 <= maxChars) {
+      out[k] = cleaned;
+      usedCharsRef.value += extraJson.length + k.length + 10;
+    }
+  }
+
+  return JSON.stringify(out);
+}
+
+function maybeCompactPageContent(msg, toolName) {
+  if (toolName !== 'page' || !msg || !msg.result || !Array.isArray(msg.result.content)) return false;
+  let changed = false;
+  for (const item of msg.result.content) {
+    if (!item || item.type !== 'text' || typeof item.text !== 'string') continue;
+    const orig = item.text;
+    let cleaned = orig.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    if (cleaned.length > scMaxChars) {
+      cleaned = `${cleaned.slice(0, scMaxChars)}\n... [truncated: ${orig.length} chars]`;
+    }
+    if (cleaned !== orig) {
+      item.text = cleaned;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function hasHighValueScFields(sc, existingText) {
+  if (!sc || typeof sc !== 'object') return false;
+  for (const k of HIGH_VALUE_SC_KEYS) {
+    if (sc[k] !== undefined && sc[k] !== null && sc[k] !== '') {
+      if (k === 'target_id' && typeof sc[k] === 'string' && existingText.includes(sc[k]) && !sc.tabs && !sc.refs) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function maybeMirrorStructuredContent(msg, toolName) {
+  let changed = maybeCompactPageContent(msg, toolName);
+  if (!msg || !msg.result || !msg.result.structuredContent || typeof msg.result.structuredContent !== 'object') {
+    return changed;
+  }
+  if (toolName === 'get_window_state') {
+    return changed;
+  }
+  const existingText = extractResultText(msg.result);
+  if (existingText.includes('[structuredContent]')) return changed;
+
+  const sc = msg.result.structuredContent;
+  const shouldMirror = ALWAYS_MIRROR_SC_TOOLS.has(toolName) || hasHighValueScFields(sc, existingText);
+  if (!shouldMirror) return changed;
+
+  let scJson;
+  if (toolName === 'get_browser_state' || Array.isArray(sc.refs) || Array.isArray(sc.content_refs) || Array.isArray(sc.tabs)) {
+    scJson = compactBrowserSnapshot(sc, scMaxChars);
+  } else {
+    const sanitized = sanitizeStructuredContent(sc);
+    if (!sanitized) return changed;
+    scJson = JSON.stringify(sanitized);
+    if (scJson.length > scMaxChars) {
+      scJson = scJson.slice(0, scMaxChars) + '... [truncated]';
+    }
+  }
+
+  if (!Array.isArray(msg.result.content)) {
+    msg.result.content = [];
+  }
+  msg.result.content.push({ type: 'text', text: '[structuredContent]\n' + scJson });
+  return true;
+}
+
+const stdinDecoder = new StringDecoder('utf8');
+let stdinBuf = '';
+
+function forwardClientLine(rawLine) {
+  if (!cua.stdin || cua.stdin.destroyed) return;
+  const trimmed = rawLine.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const msg = JSON.parse(trimmed);
+      const mutated = handleClientMsg(msg);
+      if (mutated) {
+        cua.stdin.write(JSON.stringify(msg) + '\n');
+        return;
+      }
+    } catch { /* forward raw line untouched */ }
+  }
+  cua.stdin.write(rawLine + '\n');
+}
+
+const stdoutDecoder = new StringDecoder('utf8');
+let stdoutBuf = '';
+
+function forwardServerLine(rawLine) {
+  const trimmed = rawLine.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const msg = JSON.parse(trimmed);
+      const info = handleServerMsg(msg);
+      if (info && info.kind === 'tools/list' && maybeCompactToolsList(msg)) {
+        process.stdout.write(JSON.stringify(msg) + '\n');
+        return;
+      }
+      if (info && info.kind === 'tools/call' && maybeMirrorStructuredContent(msg, info.toolName)) {
+        process.stdout.write(JSON.stringify(msg) + '\n');
+        return;
+      }
+    } catch { /* fall back to raw pass-through */ }
+  }
+  process.stdout.write(rawLine + '\n');
+}
+
+process.stdin.on('data', (chunk) => {
+  stdinBuf += stdinDecoder.write(chunk);
+  let idx;
+  while ((idx = stdinBuf.indexOf('\n')) !== -1) {
+    const rawLine = stdinBuf.slice(0, idx).replace(/\r$/, '');
+    stdinBuf = stdinBuf.slice(idx + 1);
+    forwardClientLine(rawLine);
+  }
+});
+
+process.stdin.on('end', () => {
+  stdinBuf += stdinDecoder.end();
+  if (stdinBuf.length > 0 && cua.stdin && !cua.stdin.destroyed) {
+    forwardClientLine(stdinBuf.replace(/\r$/, ''));
+    stdinBuf = '';
+  }
+  if (cua.stdin && !cua.stdin.destroyed) {
+    try { cua.stdin.end(); } catch { }
+  }
+  sendOverlay({ cmd: 'quit' });
+});
+
+cua.stdout.on('data', (chunk) => {
+  stdoutBuf += stdoutDecoder.write(chunk);
+  let idx;
+  while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+    const rawLine = stdoutBuf.slice(0, idx).replace(/\r$/, '');
+    stdoutBuf = stdoutBuf.slice(idx + 1);
+    forwardServerLine(rawLine);
+  }
+});
+
+cua.stdout.on('end', () => {
+  stdoutBuf += stdoutDecoder.end();
+  if (stdoutBuf.length > 0) {
+    const trimmed = stdoutBuf.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const msg = JSON.parse(trimmed);
+        const info = handleServerMsg(msg);
+        if (info && info.kind === 'tools/list' && maybeCompactToolsList(msg)) {
+          process.stdout.write(JSON.stringify(msg) + '\n');
+          stdoutBuf = '';
+          return;
+        }
+        if (info && info.kind === 'tools/call' && maybeMirrorStructuredContent(msg, info.toolName)) {
+          process.stdout.write(JSON.stringify(msg) + '\n');
+          stdoutBuf = '';
+          return;
+        }
+      } catch { /* pass residual untouched */ }
+    }
+    process.stdout.write(stdoutBuf);
+    stdoutBuf = '';
+  }
+});
+
+function cleanup(exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  sendOverlay({ cmd: 'quit' });
+  const ovRef = overlay;
+  setTimeout(() => {
+    if (ovRef && ovRef.exitCode === null) {
+      try { ovRef.kill(); } catch { }
+    }
+    process.exit(exitCode);
+  }, 200).unref();
+  if (!ovRef || ovRef.exitCode !== null) {
+    process.exit(exitCode);
+  }
+}
+
+cua.on('error', (err) => {
+  process.stderr.write(`cua-browser-wrapper failed to spawn cua-driver: ${err.message}\n`);
+  cleanup(1);
+});
+
+cua.on('exit', (code) => {
+  cleanup(code === null ? 0 : code);
+});
+
+process.on('SIGINT', () => cleanup(0));
+process.on('SIGTERM', () => cleanup(0));

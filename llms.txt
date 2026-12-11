@@ -1,0 +1,16 @@
+# antigravity-browser-use
+
+> Real-Chrome CDP browser automation plugin and token-compacting MCP wrapper for Cua Driver (`cua-driver`).
+
+## Key Capabilities
+- **Real Logged-In Chrome (`--grant existing-profile`)**: Attaches directly to your running Google Chrome (144+ `DevToolsActivePort`) with real cookies, sessions, and extensions—no fresh throwaway browser or re-login required.
+- **21-Tool Allowlist**: Filters `cua-driver`'s 63 raw tools down to 21 browser/page/session tools (67% smaller tool list).
+- **Auto `semantic_v2` & Snapshot Compactor**: Automatically injects `snapshot_format: "semantic_v2"`, prunes nameless generic containers and preload CSS/JS/font links, compacts refs into `ref|role|name|actions|vis|val` (~75–85% smaller snapshot payload), and keeps `target_id`/`tabs`/`continuation` tokens intact.
+- **4-Lane Router**: Lane 0 (no browser needed) -> Lane 1A (~1–3s read-only `page(get_text)` peek skipping `browser_prepare`) -> Lane 1B (interactive CDP `semantic_v2` on one reused tab) -> Lane 2 (isolated fallback subagent).
+- **Tab-Scoped Glass Border Overlay**: Pure C# Win32 overlay (`scripts/overlay/agy-border-overlay.cs`) auto-compiled locally on Windows; hides automatically whenever you switch to another Chrome tab.
+- **Browser-Hardened 3-Tier Safety Gate**: Blocks dangerous URL schemes (`javascript:`, `data:text/html`, `file://` in `browser_navigate`) and sensitive banking/crypto/password-manager hostnames without blocking benign searches.
+
+## Links
+- Repository: https://github.com/TanNguyen234/antigravity-browser-use
+- Companion Desktop Plugin: https://github.com/TanNguyen234/antigravity-computer-use
+- Underlying Driver: https://github.com/trycua/cua

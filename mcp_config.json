@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "cua-browser": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/cua-browser-wrapper.mjs",
+        "mcp",
+        "--grant",
+        "existing-profile"
+      ],
+      "env": {
+        "AGY_BORDER_ENABLED": "true",
+        "AGY_BORDER_COLOR": "#06B6D4",
+        "AGY_BORDER_COLOR_END": "#6366F1",
+        "AGY_BORDER_BADGE": "true",
+        "AGY_BORDER_BADGE_POS": "bottom-right",
+        "AGY_BORDER_LABEL": "Antigravity · Chrome",
+        "AGY_BORDER_IDLE_MS": "3500",
+        "AGY_COMPACT_TOOLS": "true",
+        "AGY_SC_MAX_CHARS": "12000"
+      },
+      "timeoutSeconds": 120
+    }
+  }
+}
