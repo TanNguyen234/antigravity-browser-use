@@ -22,11 +22,16 @@ if (-not $cua) {
 
 Write-Host "==> Installing plugin to $PluginDir ..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $PluginDir | Out-Null
-$items = @("plugin.json", "mcp_config.json", "hooks.json", "package.json", "assets", "rules", "skills", "scripts")
+$items = @("plugin.json", "mcp_config.json", "hooks.json", "package.json", "LICENSE", "README.md", "README.vi.md", "CHANGELOG.md", "assets", "rules", "skills", "scripts")
 foreach ($item in $items) {
   $src = Join-Path $repoRoot $item
-  if (Test-Path $src) {
-    Copy-Item -Recurse -Force $src (Join-Path $PluginDir $item)
+  $dest = Join-Path $PluginDir $item
+  if (-not (Test-Path $src)) { continue }
+  if (Test-Path $src -PathType Container) {
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $src "*") $dest
+  } else {
+    Copy-Item -Force $src $dest
   }
 }
 

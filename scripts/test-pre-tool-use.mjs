@@ -99,12 +99,15 @@ assertCase('03d_deny_crypto_wallet_url', mcpPayload('browser_navigate', { target
 assertCase('03e_deny_real_phantom_domain', mcpPayload('browser_navigate', { target_id: 't1', tab_id: 'tab1', url: 'https://phantom.app/download' }), 'deny');
 assertCase('03f_deny_real_binance_domain', mcpPayload('browser_navigate', { target_id: 't1', tab_id: 'tab1', url: 'https://www.binance.com/en/trade' }), 'deny');
 assertCase('03g_deny_regedit_launch', mcpPayload('launch_app', { path: 'C:\\Windows\\regedit.exe' }), 'deny');
+assertCase('03h_deny_launch_app_real_binance_host', mcpPayload('launch_app', { path: 'chrome.exe', additional_arguments: ['https://www.binance.com/en/trade'] }), 'deny');
+assertCase('03i_deny_launch_app_flag_real_binance_host', mcpPayload('launch_app', { path: 'chrome.exe', additional_arguments: ['--app=https://www.binance.com/en/trade'] }), 'deny');
 
 // 04. Dangerous URL schemes
 assertCase('04a_deny_javascript_url', mcpPayload('browser_navigate', { target_id: 't1', tab_id: 'tab1', url: 'javascript:alert(1)' }), 'deny');
 assertCase('04b_deny_data_html_url', mcpPayload('browser_navigate', { target_id: 't1', tab_id: 'tab1', url: 'data:text/html,<h1>x</h1>' }), 'deny');
 assertCase('04c_deny_file_url_in_browser_navigate', mcpPayload('browser_navigate', { target_id: 't1', tab_id: 'tab1', url: 'file:///C:/Windows/win.ini' }), 'deny');
 assertCase('04d_deny_launch_ms_msdt', mcpPayload('launch_app', { urls: ['ms-msdt:/id PCWDiagnostic'] }), 'deny');
+assertCase('04e_deny_launch_app_file_url_in_additional_arguments', mcpPayload('launch_app', { path: 'chrome.exe', additional_arguments: ['file:///C:/Windows/win.ini'] }), 'deny');
 
 // 05. Direct mcp_browser-use_* and standalone mcp_cua-browser_* tool names
 assertCase('05a_direct_mcp_browser_file_deny', directPayload('mcp_browser-use_cua-browser_browser_navigate', { target_id: 't1', tab_id: 'b1', url: 'file:///C:/Windows/win.ini' }), 'deny');
@@ -118,6 +121,8 @@ assertCase('06_fail_closed_malformed_args', '{"toolCall":{"name":"call_mcp_tool"
 // 07. No false-positive denies on benign queries/searches mentioning ambiguous brand words
 assertCase('07a_allow_benign_browser_query_phantom_exodus', mcpPayload('get_browser_state', { target_id: 't1', tab_id: 'tab1', query: 'Phantom of the Opera|Exodus|Binance' }), 'allow');
 assertCase('07b_no_deny_youtube_search_for_phantom_binance', mcpPayload('browser_navigate', { target_id: 't1', tab_id: 'tab1', url: 'https://www.youtube.com/results?search_query=phantom+exodus+binance' }), 'force_ask');
+assertCase('07c_no_deny_launch_app_kaggle_binance_path', mcpPayload('launch_app', { path: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', additional_arguments: ['https://www.kaggle.com/code/foxy0505/binance-ml'] }), 'force_ask');
+assertCase('07d_no_deny_launch_app_flag_url_github_phantom', mcpPayload('launch_app', { path: 'chrome.exe', additional_arguments: ['--app=https://github.com/user/phantom-demo'] }), 'force_ask');
 
 // 08. Once-per-conversation grant lifecycle
 const convA = 'bu-conv-alpha-1234';

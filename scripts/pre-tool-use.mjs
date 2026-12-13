@@ -15,6 +15,7 @@ function writeDecision(decision, reason = '') {
 
 function getDangerousUrlMatch(node, effectiveTool, argsJson) {
   const urlValues = [];
+  const launchArgValues = [];
   function walk(cur) {
     if (cur === null || cur === undefined) return;
     if (Array.isArray(cur)) {
@@ -23,11 +24,19 @@ function getDangerousUrlMatch(node, effectiveTool, argsJson) {
     }
     if (isPlainObject(cur)) {
       for (const [p, val] of Object.entries(cur)) {
-        if (p === 'url' || p === 'urls') {
+        const lp = p.toLowerCase();
+        if (lp === 'url' || lp === 'urls') {
           if (typeof val === 'string') urlValues.push(val);
           else if (Array.isArray(val)) {
             for (const u of val) {
               if (u !== null && u !== undefined) urlValues.push(String(u));
+            }
+          }
+        } else if (lp === 'additional_arguments') {
+          if (typeof val === 'string') launchArgValues.push(val);
+          else if (Array.isArray(val)) {
+            for (const a of val) {
+              if (a !== null && a !== undefined) launchArgValues.push(String(a));
             }
           }
         } else {
@@ -38,13 +47,23 @@ function getDangerousUrlMatch(node, effectiveTool, argsJson) {
   }
   walk(node);
 
-  const isBrowserNav = effectiveTool.toLowerCase() === 'browser_navigate';
+  const toolLower = effectiveTool.toLowerCase();
+  const isBrowserNav = toolLower === 'browser_navigate';
   for (const u of urlValues) {
     const trimmed = u.trim();
     const m = trimmed.match(/^(javascript|vbscript|ms-msdt|search-ms):/i);
     if (m) return `${m[1].toLowerCase()}:`;
     if (/^data:text\/html/i.test(trimmed)) return 'data:text/html';
     if (isBrowserNav && /^file:/i.test(trimmed)) return 'file:// in browser_navigate';
+  }
+  if (toolLower === 'launch_app') {
+    for (const arg of launchArgValues) {
+      const trimmed = arg.trim();
+      const unflagged = trimmed.replace(/^--?[a-z0-9_-]+=/i, '');
+      if (/^file:/i.test(trimmed) || /^file:/i.test(unflagged)) {
+        return 'file:// in launch_app';
+      }
+    }
   }
 
   const rawMatch = argsJson.match(/(javascript:|vbscript:|data:text\/html|ms-msdt:|search-ms:)/i);
@@ -84,6 +103,21 @@ function extractTargetSurfaceText(node, effectiveTool, fallbackRaw) {
       parts.push(t);
     }
   }
+  function pushTargetArg(raw) {
+    if (typeof raw !== 'string') return;
+    const t = raw.trim();
+    if (!t) return;
+    if (/^https?:\/\//i.test(t)) {
+      pushUrlHost(t);
+      return;
+    }
+    const flagUrl = t.match(/^--?[a-z0-9_-]+=(https?:\/\/\S+)$/i);
+    if (flagUrl) {
+      pushUrlHost(flagUrl[1]);
+      return;
+    }
+    parts.push(t);
+  }
   function walk(cur, currentTool) {
     if (cur === null || cur === undefined) return;
     if (Array.isArray(cur)) {
@@ -96,6 +130,10 @@ function extractTargetSurfaceText(node, effectiveTool, fallbackRaw) {
         if (lk === 'url' || lk === 'urls') {
           if (typeof v === 'string') pushUrlHost(v);
           else if (Array.isArray(v)) v.forEach((u) => pushUrlHost(String(u)));
+        } else if (lk === 'additional_arguments') {
+          if (typeof v === 'string') pushTargetArg(v);
+          else if (Array.isArray(v)) v.forEach((x) => { if (typeof x === 'string') pushTargetArg(x); });
+          else walk(v, currentTool);
         } else if (TARGET_FIELD_KEYS.has(lk) || (lk === 'name' && currentTool === 'launch_app')) {
           if (typeof v === 'string') parts.push(v);
           else if (Array.isArray(v)) v.forEach((x) => { if (typeof x === 'string') parts.push(x); });

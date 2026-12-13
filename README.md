@@ -107,7 +107,8 @@ Point any MCP client to `scripts/cua-browser-wrapper.mjs`—zero `npm install` r
       "env": {
         "AGY_BORDER_ENABLED": "true",
         "AGY_COMPACT_TOOLS": "true",
-        "AGY_SC_MAX_CHARS": "12000"
+        "AGY_SC_MAX_CHARS": "12000",
+        "AGY_PAGE_MAX_CHARS": "24000"
       }
     }
   }
@@ -126,10 +127,10 @@ claude mcp add cua-browser -- node /ABS/PATH/TO/antigravity-browser-use/scripts/
 
 When calling `get_browser_state({target_id, tab_id})`, `cua-browser-wrapper.mjs` automatically:
 1. Injects `snapshot_format: "semantic_v2"` if omitted.
-2. Places high-value navigation state (`target_id`, `tab_id`, `tabs`, `snapshot`, `continuation`, `next_call`, `outline`) **first** so pagination tokens are never cut off.
-3. Strips nameless `generic`/`none` containers, empty offscreen nodes, and preload `<link>` CSS/JS/font noise.
-4. Serializes kept interactive nodes into compact pipe-delimited lines: `ref|role|name|actions|vis|val`.
-5. Normalizes excessive blank lines in `page(get_text)` output.
+2. Places high-value navigation state (`page`, `target_id`, `tab_id`, `tabs`, `snapshot`, `continuation`, `next_call`, `outline`) **first** so page URL/title and pagination tokens are never cut off, while keeping tab-scoped border titles synchronized across SPA route changes.
+3. Strips nameless `generic`/`none` containers, code-editor OOPIF syntax tokens (`statictext` with `type`/`pointer` only), duplicate child `statictext` labels matching parent controls, empty offscreen nodes, and preload `<link>` CSS/JS/font noise.
+4. Prioritizes `upload` file inputs and `main`-frame interactive controls into compact pipe-delimited lines: `ref|role|name|actions|vis|val|frame`, while dynamically expanding text limits during focused `scope_ref` subtree zooms.
+5. Normalizes excessive blank lines and applies head+tail truncation (`AGY_PAGE_MAX_CHARS=24000`) to `page(get_text)` output so end-of-page logs/tracebacks survive.
 
 ---
 
@@ -139,7 +140,7 @@ Every call passes through `scripts/pre-tool-use.mjs` before reaching Chrome:
 
 | Tier | Decision | What It Covers |
 | :--- | :--- | :--- |
-| **Tier 1** | `deny` *(Permanent)* | Dangerous URL schemes (`javascript:`, `vbscript:`, `data:text/html`, `ms-msdt:`, `search-ms:`, and `file://` inside `browser_navigate`), password managers (`1Password`, `Bitwarden`, `KeePassXC`, `LastPass`, `Vaultwarden`), and sensitive banking/payment/crypto hostnames (`Vietcombank`, `PayPal`, `Binance`, `MetaMask`, `Phantom`, `Ledger`, etc.). Domain checks inspect URL hostnames—so benign searches like `"Phantom of the Opera"` or YouTube searches are never false-denied. |
+| **Tier 1** | `deny` *(Permanent)* | Dangerous URL schemes (`javascript:`, `vbscript:`, `data:text/html`, `ms-msdt:`, `search-ms:`, and `file://` in `browser_navigate` and `launch_app.additional_arguments`), password managers (`1Password`, `Bitwarden`, `KeePassXC`, `LastPass`, `Vaultwarden`), and sensitive banking/payment/crypto hostnames (`Vietcombank`, `PayPal`, `Binance`, `MetaMask`, `Phantom`, `Ledger`, etc.). Domain checks inspect URL hostnames—including URLs in `launch_app.additional_arguments`—so benign searches like `"Phantom of the Opera"` or repo/notebook paths are never false-denied. |
 | **Tier 2** | `allow` *(Auto)* | Read-only inspection calls: `list_windows`, `get_window_state`, `page`, `get_browser_state`, `start/get/list/end_session`, `health_report`, `check_permissions`. |
 | **Tier 3** | `force_ask` *(Once/Chat)* | First mutating browser action (`browser_prepare`, `browser_navigate`, `browser_click`, `browser_type`, `browser_select`, `browser_pointer`, `browser_dialog`, `browser_set_input_files`, `browser_download`) asks once per conversation. Subsequent safe actions in that chat auto-run for 24h while Tier 1 blocks remain enforced. |
 
@@ -154,7 +155,8 @@ Every call passes through `scripts/pre-tool-use.mjs` before reaching Chrome:
 | :--- | :--- | :--- |
 | `AGY_CUA_BIN` | Auto-detected | Override path to `cua-driver` (otherwise checks `PATH` and OS defaults). |
 | `AGY_COMPACT_TOOLS` | `true` | Restricts `tools/list` to the 21-tool browser allowlist (`63 → 21`) and trims descriptions. |
-| `AGY_SC_MAX_CHARS` | `12000` | Max character budget for compacted `[structuredContent]` snapshots & `page` output. |
+| `AGY_SC_MAX_CHARS` | `12000` | Max character budget for compacted `[structuredContent]` snapshots & non-`page` mirrored payloads. |
+| `AGY_PAGE_MAX_CHARS` | `24000` | Max character budget for `page(get_text)` output (uses 40% head + 60% tail truncation when exceeded). |
 | `AGY_BORDER_ENABLED` | `true` | Enable/disable the tab-scoped Win32 glass border overlay (`false` disables). |
 | `AGY_BORDER_COLOR` | `#06B6D4` | Primary gradient border color (hex). |
 | `AGY_BORDER_COLOR_END` | `#6366F1` | Secondary gradient border color (hex). |

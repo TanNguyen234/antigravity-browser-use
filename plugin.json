@@ -1,7 +1,7 @@
 {
   "name": "browser-use",
   "displayName": "Browser Use (Real Chrome CDP)",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Operate real, logged-in Google Chrome tabs via Cua Driver CDP: 4-Lane Router, auto semantic_v2 snapshots with ~75-85% token compaction, tab-scoped Win32 glass border overlay, and browser-hardened PreToolUse safety guardrails.",
   "logo": "assets/logo.svg",
   "author": {

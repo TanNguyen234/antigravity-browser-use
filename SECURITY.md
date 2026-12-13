@@ -5,7 +5,7 @@
 `antigravity-browser-use` enforces a 3-tier `PreToolUse` / `PostToolUse` hook gate (`scripts/pre-tool-use.mjs`, `scripts/post-tool-use.mjs`, `scripts/grant-store.mjs`) in front of `cua-driver`:
 
 1. **Tier 1 (Permanent Deny — Never Bypassed by Conversation Grants)**:
-   - Dangerous URL schemes (`javascript:`, `vbscript:`, `data:text/html`, `ms-msdt:`, `search-ms:`, and `file://` in `browser_navigate`).
+   - Dangerous URL schemes (`javascript:`, `vbscript:`, `data:text/html`, `ms-msdt:`, `search-ms:`, and `file://` in `browser_navigate` and `launch_app.additional_arguments`).
    - Password managers (`1Password`, `Bitwarden`, `KeePassXC`, `LastPass`, `Dashlane`, `NordPass`, `Proton Pass`, `Vaultwarden`, `Credential Manager`) and privileged OS admin targets (`regedit`, `Task Manager`, `Administrator: PowerShell`).
    - Banking, payment, and crypto wallet domains (`vietcombank`, `techcombank`, `paypal`, `binance`, `okx`, `bybit`, `metamask`, `phantom`, `rabby`, `ledger live`, `trezor`, `exodus`) — checked strictly on URL hostnames and app targets so benign searches (e.g. searching `"Phantom of the Opera"` or `"Binance"` on YouTube) are never false-denied.
 2. **Tier 2 (Read-Only Allow)**:

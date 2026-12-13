@@ -17,7 +17,8 @@
         "AGY_BORDER_LABEL": "Antigravity · Chrome",
         "AGY_BORDER_IDLE_MS": "3500",
         "AGY_COMPACT_TOOLS": "true",
-        "AGY_SC_MAX_CHARS": "12000"
+        "AGY_SC_MAX_CHARS": "12000",
+        "AGY_PAGE_MAX_CHARS": "24000"
       },
       "timeoutSeconds": 120
     }

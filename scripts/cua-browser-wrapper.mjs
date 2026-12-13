@@ -26,6 +26,7 @@ const baseLabel = (process.env.AGY_BORDER_LABEL || 'Antigravity · Chrome').trim
 const idleMs = Math.max(500, parseInt(process.env.AGY_BORDER_IDLE_MS || '3500', 10) || 3500);
 const compactTools = !['false', '0', 'off'].includes(String(process.env.AGY_COMPACT_TOOLS || 'true').toLowerCase());
 const scMaxChars = Math.max(2000, parseInt(process.env.AGY_SC_MAX_CHARS || '12000', 10) || 12000);
+const pageMaxChars = Math.max(4000, parseInt(process.env.AGY_PAGE_MAX_CHARS || '24000', 10) || 24000);
 
 function resolveCuaBin() {
   if (process.env.AGY_CUA_BIN && process.env.AGY_CUA_BIN.trim()) {
@@ -379,8 +380,11 @@ function indexTabsFromPayload(obj) {
       if (typeof tab.active === 'boolean') lruSet(tabIdToActive, tab.tab_id, tab.active);
     }
   }
-  if (typeof obj.tab_id === 'string' && typeof obj.title === 'string') {
-    const title = cleanTabTitle(obj.title);
+  const objTitle = typeof obj.title === 'string'
+    ? obj.title
+    : (obj.page && typeof obj.page === 'object' && typeof obj.page.title === 'string' ? obj.page.title : '');
+  if (typeof obj.tab_id === 'string' && objTitle) {
+    const title = cleanTabTitle(objTitle);
     if (title) lruSet(tabIdToTitle, obj.tab_id, title);
   }
 }
@@ -501,7 +505,10 @@ function handleServerMsg(msg) {
     }
     if (!tid && typeof obj.target_id === 'string') tid = obj.target_id;
     if (!tabId && typeof obj.tab_id === 'string') tabId = obj.tab_id;
-    if (!pageTitle && typeof obj.title === 'string') pageTitle = cleanTabTitle(obj.title);
+    const rawPageTitle = typeof obj.title === 'string'
+      ? obj.title
+      : (obj.page && typeof obj.page === 'object' && typeof obj.page.title === 'string' ? obj.page.title : '');
+    if (!pageTitle && rawPageTitle) pageTitle = cleanTabTitle(rawPageTitle);
   };
 
   collectFromObj(sc);
@@ -574,11 +581,27 @@ const HIGH_VALUE_SC_KEYS = [
   'binding_quality', 'mutation_allowed',
 ];
 
+const INTERACTIVE_ROLES = new Set([
+  'button', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'combobox',
+  'textbox', 'searchbox', 'checkbox', 'radio', 'switch', 'link', 'slider',
+  'spinbutton', 'option', 'listbox', 'treeitem', 'dialog', 'alertdialog',
+]);
+
+function looksLikeBase64Blob(str, keyHint = '') {
+  if (typeof str !== 'string' || str.length <= 1500) return false;
+  if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(str)) return true;
+  if (/image|screenshot|png|jpeg|jpg|webp|base64|data/i.test(keyHint)) {
+    const sample = str.slice(0, 512).replace(/[\r\n]/g, '');
+    return sample.length >= 256 && /^[A-Za-z0-9+/=_-]+$/.test(sample);
+  }
+  return false;
+}
+
 function sanitizeStructuredContent(value, keyHint = '') {
   if (value === null || value === undefined) return undefined;
   if (typeof value === 'string') {
     if (value.length === 0) return undefined;
-    if (value.length > 1500 && /image|screenshot|png|base64|data/i.test(keyHint)) {
+    if (looksLikeBase64Blob(value, keyHint)) {
       return '[omitted base64]';
     }
     return value;
@@ -611,19 +634,31 @@ function isPreloadNoiseRef(item) {
   return false;
 }
 
-function formatCompactRefLine(item) {
+function isEditorTokenNoiseRef(item) {
+  const role = String(item.role || item.node || '').toLowerCase();
+  if (role !== 'statictext') return false;
+  const actions = Array.isArray(item.actions) ? item.actions.map((a) => String(a).toLowerCase()) : [];
+  if (actions.length === 0 || !actions.includes('type')) return false;
+  return actions.every((a) => a === 'type' || a === 'pointer');
+}
+
+function formatCompactRefLine(item, opts = {}) {
   if (!item || typeof item !== 'object') return null;
   if (isPreloadNoiseRef(item)) return null;
+  const isFocusedZoom = Boolean(opts.isFocusedZoom);
+  if (!isFocusedZoom && isEditorTokenNoiseRef(item)) return null;
 
+  const nameMax = opts.nameMax ?? 120;
+  const valMax = opts.valMax ?? 80;
   const ref = String(item.ref || item.id || '').trim();
   const role = String(item.role || item.node || '').trim();
   const rawName = item.name || item.label || item.text || '';
   const name = typeof rawName === 'string'
-    ? rawName.replace(/\s+/g, ' ').replace(/\|/g, '/').trim().slice(0, 120)
+    ? rawName.replace(/\s+/g, ' ').replace(/\|/g, '/').trim().slice(0, nameMax)
     : '';
   const rawVal = item.value;
   const val = typeof rawVal === 'string' && rawVal.trim()
-    ? rawVal.replace(/\s+/g, ' ').replace(/\|/g, '/').trim().slice(0, 80)
+    ? rawVal.replace(/\s+/g, ' ').replace(/\|/g, '/').trim().slice(0, valMax)
     : '';
   const actions = Array.isArray(item.actions) && item.actions.length > 0
     ? item.actions.join(',')
@@ -641,19 +676,70 @@ function formatCompactRefLine(item) {
   return parts.join('|');
 }
 
-function compactRefBucket(items, usedCharsRef, maxChars, reserveFooter) {
+function refPriorityTier(item) {
+  const role = String(item.role || item.node || '').toLowerCase();
+  const actions = Array.isArray(item.actions) ? item.actions.map((a) => String(a).toLowerCase()) : [];
+  if (actions.includes('upload')) return 0;
+  const isMain = !item.frame || item.frame === 'main';
+  const isOff = String(item.visibility || '') === 'offscreen';
+  const isInteractive = INTERACTIVE_ROLES.has(role);
+  if (isMain && isInteractive && !isOff) return 1;
+  if ((!isMain && isInteractive && !isOff) || (isMain && !isOff)) return 2;
+  if (isMain && isInteractive) return 3;
+  return 4;
+}
+
+function compactRefBucket(items, usedCharsRef, maxChars, reserveFooter, opts = {}) {
   const kept = [];
   let prunedNoise = 0;
   let omittedBudget = 0;
-  for (const item of items) {
-    const line = formatCompactRefLine(item);
+  const isFocusedZoom = Boolean(opts.isFocusedZoom);
+
+  const parentLabels = new Set();
+  if (!isFocusedZoom) {
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const role = String(item.role || item.node || '').toLowerCase();
+      if (!INTERACTIVE_ROLES.has(role)) continue;
+      const rawName = item.name || item.label || item.text || '';
+      const normName = typeof rawName === 'string' ? rawName.replace(/\s+/g, ' ').trim().toLowerCase() : '';
+      if (!normName) continue;
+      const frameKey = item.frame || 'main';
+      parentLabels.add(`${frameKey}::${normName}`);
+    }
+  }
+
+  const prioritized = [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    if (item && typeof item === 'object' && !isFocusedZoom) {
+      const role = String(item.role || item.node || '').toLowerCase();
+      if (role === 'statictext') {
+        const actions = Array.isArray(item.actions) ? item.actions.map((a) => String(a).toLowerCase()) : [];
+        const hasOwnAction = actions.includes('upload') || actions.includes('type') || actions.includes('select');
+        const rawName = item.name || item.label || item.text || '';
+        const normName = typeof rawName === 'string' ? rawName.replace(/\s+/g, ' ').trim().toLowerCase() : '';
+        const frameKey = item.frame || 'main';
+        if (!hasOwnAction && normName && parentLabels.has(`${frameKey}::${normName}`)) {
+          prunedNoise++;
+          continue;
+        }
+      }
+    }
+    const line = formatCompactRefLine(item, opts);
     if (!line) {
       prunedNoise++;
       continue;
     }
-    const lineCost = JSON.stringify(line).length + 2;
+    prioritized.push({ tier: refPriorityTier(item), idx, line });
+  }
+
+  prioritized.sort((a, b) => (a.tier !== b.tier ? a.tier - b.tier : a.idx - b.idx));
+
+  for (const entry of prioritized) {
+    const lineCost = JSON.stringify(entry.line).length + 2;
     if (usedCharsRef.value + lineCost + reserveFooter <= maxChars) {
-      kept.push(line);
+      kept.push(entry.line);
       usedCharsRef.value += lineCost;
     } else {
       omittedBudget++;
@@ -666,7 +752,7 @@ function compactBrowserSnapshot(sc, maxChars) {
   const out = {};
   const priorityKeys = [
     'mode', 'target_id', 'tab_id', 'binding_quality', 'mutation_allowed',
-    'url', 'title', 'snapshot', 'continuation', 'next_call', 'error', 'refusal',
+    'url', 'title', 'page', 'snapshot', 'continuation', 'next_call', 'error', 'refusal',
     'dialog', 'dialogs', 'screenshot', 'window_id', 'pid',
   ];
   for (const k of priorityKeys) {
@@ -705,21 +791,37 @@ function compactBrowserSnapshot(sc, maxChars) {
   const hasRefs = Array.isArray(sc.refs) && sc.refs.length > 0;
   const hasContentRefs = Array.isArray(sc.content_refs) && sc.content_refs.length > 0;
   if (hasRefs || hasContentRefs) {
-    out.refs_fmt = 'ref|role|name|actions|vis|val';
+    out.refs_fmt = 'ref|role|name|actions|vis|val|frame';
   }
+
+  const totalItems = (hasRefs ? sc.refs.length : 0) + (hasContentRefs ? sc.content_refs.length : 0);
+  const isSubtree = Boolean(sc.snapshot && sc.snapshot.scope === 'subtree');
+  let nameMax = 120;
+  let valMax = 80;
+  let isFocusedZoom = false;
+  if (totalItems > 0 && totalItems <= 5) {
+    nameMax = Math.min(Math.max(120, Math.floor((maxChars - 1024) / totalItems)), 6000);
+    valMax = Math.min(Math.floor(nameMax / 2), 3000);
+    isFocusedZoom = true;
+  } else if (isSubtree && totalItems <= 20) {
+    nameMax = 600;
+    valMax = 300;
+    isFocusedZoom = true;
+  }
+  const refOpts = { nameMax, valMax, isFocusedZoom };
 
   const usedCharsRef = { value: JSON.stringify(out).length };
   const reserveFooter = 96;
 
   if (hasRefs) {
-    const res = compactRefBucket(sc.refs, usedCharsRef, maxChars, reserveFooter);
+    const res = compactRefBucket(sc.refs, usedCharsRef, maxChars, reserveFooter, refOpts);
     if (res.kept.length > 0) out.refs = res.kept;
     if (res.prunedNoise > 0) out.refs_pruned_noise = res.prunedNoise;
     if (res.omittedBudget > 0) out.refs_omitted = res.omittedBudget;
   }
 
   if (hasContentRefs) {
-    const res = compactRefBucket(sc.content_refs, usedCharsRef, maxChars, reserveFooter);
+    const res = compactRefBucket(sc.content_refs, usedCharsRef, maxChars, reserveFooter, refOpts);
     if (res.kept.length > 0) out.content_refs = res.kept;
     if (res.prunedNoise > 0) out.content_pruned_noise = res.prunedNoise;
     if (res.omittedBudget > 0) out.content_omitted = res.omittedBudget;
@@ -746,8 +848,13 @@ function maybeCompactPageContent(msg, toolName) {
     if (!item || item.type !== 'text' || typeof item.text !== 'string') continue;
     const orig = item.text;
     let cleaned = orig.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-    if (cleaned.length > scMaxChars) {
-      cleaned = `${cleaned.slice(0, scMaxChars)}\n... [truncated: ${orig.length} chars]`;
+    if (cleaned.length > pageMaxChars) {
+      const markerReserve = 120;
+      const budget = Math.max(1000, pageMaxChars - markerReserve);
+      const headLen = Math.floor(budget * 0.4);
+      const tailLen = budget - headLen;
+      const omitted = cleaned.length - headLen - tailLen;
+      cleaned = `${cleaned.slice(0, headLen)}\n\n... [truncated ${omitted} middle chars of ${orig.length} total; head=${headLen}, tail=${tailLen}] ...\n\n${cleaned.slice(-tailLen)}`;
     }
     if (cleaned !== orig) {
       item.text = cleaned;

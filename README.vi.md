@@ -107,7 +107,8 @@ Trỏ cấu hình MCP tới `scripts/cua-browser-wrapper.mjs` (không cần `npm
       "env": {
         "AGY_BORDER_ENABLED": "true",
         "AGY_COMPACT_TOOLS": "true",
-        "AGY_SC_MAX_CHARS": "12000"
+        "AGY_SC_MAX_CHARS": "12000",
+        "AGY_PAGE_MAX_CHARS": "24000"
       }
     }
   }
@@ -126,10 +127,10 @@ claude mcp add cua-browser -- node /DUONG_DAN_TUYET_DOI/antigravity-browser-use/
 
 Khi agent gọi `get_browser_state({target_id, tab_id})`, `cua-browser-wrapper.mjs` tự động thực hiện:
 1. Gắn `snapshot_format: "semantic_v2"` nếu chưa truyền.
-2. Đẩy toàn bộ metadata quan trọng (`target_id`, `tab_id`, `tabs`, `snapshot`, `continuation`, `next_call`, `outline`) lên đầu để không bao giờ bị cắt mất token phân trang.
-3. Loại bỏ các thẻ `generic`/`none` không tên, node rỗng ngoài màn hình, và link preload CSS/JS/font.
-4. Định dạng node tương tác thành chuỗi gọn `ref|role|name|actions|vis|val`.
-5. Dọn khoảng trắng dư thừa trong kết quả `page(get_text)`.
+2. Đẩy toàn bộ metadata quan trọng (`page`, `target_id`, `tab_id`, `tabs`, `snapshot`, `continuation`, `next_call`, `outline`) lên đầu để không bao giờ bị cắt mất URL/tiêu đề trang hay token phân trang, đồng thời giữ tiêu đề viền bám tab luôn đồng bộ khi SPA đổi route.
+3. Loại bỏ các thẻ `generic`/`none` không tên, token cú pháp bên trong editor OOPIF (`statictext` chỉ có `type`/`pointer`), thẻ `statictext` con trùng nhãn với `button`/`menuitem`/`tab`/`link` cha, node rỗng ngoài màn hình, và link preload CSS/JS/font.
+4. Ưu tiên nút `upload` file và control tương tác ở `main` frame trước, định dạng thành chuỗi gọn `ref|role|name|actions|vis|val|frame`, và tự động nới giới hạn ký tự khi zoom vào `scope_ref`.
+5. Dọn khoảng trắng dư thừa và cắt theo đầu+đuôi (`AGY_PAGE_MAX_CHARS=24000`) trong kết quả `page(get_text)` để giữ lại log/traceback ở cuối trang.
 
 ---
 
@@ -139,7 +140,7 @@ Mọi lệnh đều đi qua `scripts/pre-tool-use.mjs` trước khi gửi tới 
 
 | Tầng | Quyết định | Phạm vi kiểm soát |
 | :--- | :--- | :--- |
-| **Tầng 1** | `deny` *(Chặn vĩnh viễn)* | Scheme URL nguy hiểm (`javascript:`, `vbscript:`, `data:text/html`, `ms-msdt:`, `search-ms:`, và `file://` trong `browser_navigate`), trình quản lý mật khẩu (`1Password`, `Bitwarden`, `KeePassXC`, `LastPass`, `Vaultwarden`), và tên miền ngân hàng/ví crypto (`Vietcombank`, `PayPal`, `Binance`, `MetaMask`, `Phantom`, `Ledger`...). Kiểm tra theo hostname URL nên các truy vấn tìm kiếm bình thường (ví dụ tìm *"Phantom of the Opera"* hay tìm trên YouTube) không bị chặn nhầm. |
+| **Tầng 1** | `deny` *(Chặn vĩnh viễn)* | Scheme URL nguy hiểm (`javascript:`, `vbscript:`, `data:text/html`, `ms-msdt:`, `search-ms:`, và `file://` trong `browser_navigate` lẫn `launch_app.additional_arguments`), trình quản lý mật khẩu (`1Password`, `Bitwarden`, `KeePassXC`, `LastPass`, `Vaultwarden`), và tên miền ngân hàng/ví crypto (`Vietcombank`, `PayPal`, `Binance`, `MetaMask`, `Phantom`, `Ledger`...). Kiểm tra theo hostname URL (kể cả URL trong `launch_app.additional_arguments`) nên các truy vấn tìm kiếm hay đường dẫn repo/notebook bình thường không bị chặn nhầm. |
 | **Tầng 2** | `allow` *(Tự động cho phép)* | Các thao tác chỉ đọc: `list_windows`, `get_window_state`, `page`, `get_browser_state`, `start/get/list/end_session`, `health_report`, `check_permissions`. |
 | **Tầng 3** | `force_ask` *(Hỏi 1 lần/chat)* | Thao tác tương tác đầu tiên (`browser_prepare`, `browser_navigate`, `browser_click`, `browser_type`, `browser_select`, `browser_pointer`, `browser_dialog`, `browser_set_input_files`, `browser_download`) hỏi xác nhận 1 lần cho mỗi cuộc trò chuyện. Các bước an toàn tiếp theo trong cùng đoạn chat sẽ tự chạy trong 24 giờ, còn Tầng 1 luôn bị chặn cứng. |
 
@@ -151,7 +152,8 @@ Mọi lệnh đều đi qua `scripts/pre-tool-use.mjs` trước khi gửi tới 
 | :--- | :--- | :--- |
 | `AGY_CUA_BIN` | Tự dò tìm | Chỉ định đường dẫn tới `cua-driver` (mặc định tự tìm trong `PATH` và thư mục cài đặt chuẩn). |
 | `AGY_COMPACT_TOOLS` | `true` | Giới hạn `tools/list` còn đúng 21 tool browser (`63 → 21`) và cắt gọn mô tả dài. |
-| `AGY_SC_MAX_CHARS` | `12000` | Giới hạn ký tự cho snapshot `[structuredContent]` đã nén và kết quả `page`. |
+| `AGY_SC_MAX_CHARS` | `12000` | Giới hạn ký tự cho snapshot `[structuredContent]` đã nén và dữ liệu mirror khác. |
+| `AGY_PAGE_MAX_CHARS` | `24000` | Giới hạn ký tự cho kết quả `page(get_text)` (tự giữ 40% đầu + 60% cuối khi vượt ngưỡng). |
 | `AGY_BORDER_ENABLED` | `true` | Bật/tắt viền kính Win32 bám theo tab (`false` để tắt). |
 | `AGY_BORDER_COLOR` | `#06B6D4` | Màu bắt đầu của viền gradient (hex). |
 | `AGY_BORDER_COLOR_END` | `#6366F1` | Màu kết thúc của viền gradient (hex). |
