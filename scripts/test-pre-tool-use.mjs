@@ -142,6 +142,28 @@ assertCase('08e_different_conversation_isolated', mcpPayload('browser_click', { 
 invokePostHookRaw(mcpPayload('click', { pid: 1 }, 'computer-use_cua-desktop', convB));
 assertCase('08f_other_mcp_server_post_tool_does_not_grant', mcpPayload('browser_click', { target_id: 't1', tab_id: 'tab1', ref: 'p1:5' }, 'browser-use_cua-browser', convB), 'force_ask');
 
+// 09. Hardened payment domains, Binance public/testnet allowlist, safe browser_type text, and failed post-hook isolation
+assertCase('09a_deny_stripe_dashboard_host', mcpPayload('browser_navigate', { target_id: 't1', tab_id: 'tab1', url: 'https://dashboard.stripe.com/payments' }), 'deny');
+assertCase('09b_deny_google_pay_host', mcpPayload('browser_navigate', { target_id: 't1', tab_id: 'tab1', url: 'https://pay.google.com/gp/w/u/0/home' }), 'deny');
+assertCase('09c_allow_binance_vision_data', mcpPayload('browser_navigate', { target_id: 't1', tab_id: 'tab1', url: 'https://data.binance.vision/?prefix=data/spot/monthly/klines/' }), 'force_ask');
+assertCase('09d_allow_binance_testnet', mcpPayload('browser_navigate', { target_id: 't1', tab_id: 'tab1', url: 'https://testnet.binance.vision/' }), 'force_ask');
+assertCase('09e_allow_browser_type_mentioning_javascript_text', mcpPayload('browser_type', { target_id: 't1', tab_id: 'tab1', ref: 'p1:2', text: 'Use javascript: void(0) carefully in docs' }), 'force_ask');
+
+const convC = 'bu-conv-fail-9999';
+invokePostHookRaw(JSON.stringify({
+  conversation_id: convC,
+  toolCall: { name: 'call_mcp_tool', args: { ServerName: 'browser-use_cua-browser', ToolName: 'browser_click', Arguments: { target_id: 't1', tab_id: 'tab1', ref: 'p1:1' } } },
+  result: { isError: true, content: [{ type: 'text', text: 'refused (browser_consent_required)' }], structuredContent: { status: 'refused' } },
+}));
+assertCase('09f_failed_post_tool_result_does_not_grant', mcpPayload('browser_click', { target_id: 't1', tab_id: 'tab1', ref: 'p1:2' }, 'browser-use_cua-browser', convC), 'force_ask');
+
+invokePostHookRaw(JSON.stringify({
+  conversation_id: convC,
+  toolCall: { name: 'call_mcp_tool', args: { ServerName: 'browser-use_cua-browser', ToolName: 'browser_click', Arguments: { target_id: 't1', tab_id: 'tab1', ref: 'p1:1' } } },
+  result: { isError: false, content: [{ type: 'text', text: 'clicked ok' }] },
+}));
+assertCase('09g_snake_case_conversation_id_grants_cleanly', mcpPayload('browser_click', { target_id: 't1', tab_id: 'tab1', ref: 'p1:2' }, 'browser-use_cua-browser', convC), 'allow');
+
 fs.rmSync(isolatedPluginData, { recursive: true, force: true });
 
 const elapsedMs = Math.round(performance.now() - t0);

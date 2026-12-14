@@ -23,7 +23,9 @@ const borderBadge = process.env.AGY_BORDER_BADGE || 'true';
 const borderBadgePos = process.env.AGY_BORDER_BADGE_POS || 'bottom-right';
 const borderFgOnly = process.env.AGY_BORDER_FOREGROUND_ONLY || 'false';
 const baseLabel = (process.env.AGY_BORDER_LABEL || 'Antigravity · Chrome').trim() || 'Antigravity · Chrome';
-const idleMs = Math.max(500, parseInt(process.env.AGY_BORDER_IDLE_MS || '3500', 10) || 3500);
+const idleMs = Math.max(500, parseInt(process.env.AGY_BORDER_IDLE_MS || '30000', 10) || 30000);
+const COMPILE_RETRY_COOLDOWN_MS = 30000;
+const RECOVERABLE_BROWSER_ERROR_RE = /\b(browser_ref_stale|browser_input_trust_unavailable|browser_action_unavailable)\b/i;
 const compactTools = !['false', '0', 'off'].includes(String(process.env.AGY_COMPACT_TOOLS || 'true').toLowerCase());
 const scMaxChars = Math.max(2000, parseInt(process.env.AGY_SC_MAX_CHARS || '12000', 10) || 12000);
 const pageMaxChars = Math.max(4000, parseInt(process.env.AGY_PAGE_MAX_CHARS || '24000', 10) || 24000);
@@ -70,8 +72,10 @@ function findWindowsCsc() {
 }
 
 let cachedOverlayExePath = null;
-let overlayCompileAttempted = false;
+let overlayCompileAttemptedAt = 0;
 let overlayCompileInFlight = false;
+let pendingOverlayAfterCompile = null;
+let pendingOverlayAfterCompileAt = 0;
 
 function getCachedOverlayExePath() {
   if (cachedOverlayExePath) return cachedOverlayExePath;
@@ -86,8 +90,11 @@ function getCachedOverlayExePath() {
 }
 
 function triggerOverlayCompileAsync() {
-  if (overlayCompileAttempted || overlayCompileInFlight || process.platform !== 'win32') return;
-  overlayCompileAttempted = true;
+  if (overlayCompileInFlight || process.platform !== 'win32') return;
+  if (overlayCompileAttemptedAt && (Date.now() - overlayCompileAttemptedAt) < COMPILE_RETRY_COOLDOWN_MS) {
+    return;
+  }
+  overlayCompileAttemptedAt = Date.now();
   const csc = findWindowsCsc();
   const outExe = getCachedOverlayExePath();
   if (!csc || !outExe || !fs.existsSync(OVERLAY_CS_PATH)) return;
@@ -115,6 +122,15 @@ function triggerOverlayCompileAsync() {
             fs.unlinkSync(tmpExe);
           }
         } catch { /* ignore rename race */ }
+        if (
+          pendingOverlayAfterCompile &&
+          !shuttingDown &&
+          (Date.now() - pendingOverlayAfterCompileAt) < 15000
+        ) {
+          const replayObj = pendingOverlayAfterCompile;
+          pendingOverlayAfterCompile = null;
+          sendOverlay(replayObj);
+        }
       } else {
         try { if (fs.existsSync(tmpExe)) fs.unlinkSync(tmpExe); } catch { /* ignore */ }
       }
@@ -199,6 +215,12 @@ function ensureOverlay() {
 
 function sendOverlay(obj) {
   if (!borderEnabled) return;
+  if (obj.cmd === 'show') {
+    pendingOverlayAfterCompile = obj;
+    pendingOverlayAfterCompileAt = Date.now();
+  } else if (obj.cmd === 'hide' || obj.cmd === 'quit') {
+    pendingOverlayAfterCompile = null;
+  }
   const ov = obj.cmd === 'quit' ? overlay : ensureOverlay();
   if (!ov || !ov.stdin || ov.stdin.destroyed || !ov.stdin.writable) return;
   try {
@@ -298,10 +320,18 @@ function handleClientMsg(msg) {
 
     const browser = isBrowserTool(toolName);
     const tabId = typeof args.tab_id === 'string' ? args.tab_id : '';
-    const expectedTitle = tabId ? (tabIdToTitle.get(tabId) || '') : '';
+    const isNavigating = toolName === 'browser_navigate';
+    if (isNavigating && tabId) {
+      tabIdToTitle.delete(tabId);
+      lruSet(tabIdToActive, tabId, true);
+    } else if (browser && tabId && toolName !== 'get_browser_state') {
+      lruSet(tabIdToActive, tabId, true);
+    }
+    const expectedTitle = (!isNavigating && tabId) ? (tabIdToTitle.get(tabId) || '') : '';
+    const titleGraceMs = (isNavigating || toolName === 'browser_click' || toolName === 'browser_select') ? 3000 : 0;
 
     // Avoid flashing on wrong tab when acting on a known inactive tab without cached title
-    if (browser && tabId && tabIdToActive.get(tabId) === false && !expectedTitle) {
+    if (browser && tabId && !isNavigating && tabIdToActive.get(tabId) === false && !expectedTitle) {
       return mutated;
     }
 
@@ -314,9 +344,11 @@ function handleClientMsg(msg) {
         cmd: 'show',
         hwnd,
         label: baseLabel,
-        ttlMs: 30000,
+        ttlMs: Math.max(30000, idleMs),
         isBrowser: true,
         expectedTitle,
+        clearExpectedTitle: isNavigating,
+        titleGraceMs,
       });
     } else if (browser) {
       sendOverlay({
@@ -325,9 +357,11 @@ function handleClientMsg(msg) {
         pid: toPositiveInt(args && args.pid),
         processName: 'chrome',
         label: baseLabel,
-        ttlMs: 30000,
+        ttlMs: Math.max(30000, idleMs),
         isBrowser: true,
         expectedTitle,
+        clearExpectedTitle: isNavigating,
+        titleGraceMs,
       });
     }
   }
@@ -464,17 +498,34 @@ function handleServerMsg(msg) {
   const { toolName, args } = pending;
   if (toolName === 'end_session') return { kind: 'tools/call', toolName };
 
+  const sc = msg.result && msg.result.structuredContent && typeof msg.result.structuredContent === 'object'
+    ? msg.result.structuredContent
+    : null;
+  const txt = msg.result ? extractResultText(msg.result) : '';
+
   if (msg.error || !msg.result || msg.result.isError) {
+    const scErrCode = sc && sc.error && typeof sc.error.code === 'string' ? sc.error.code : '';
+    const isRecoverableRefusal =
+      Boolean(!msg.error && msg.result && msg.result.isError) &&
+      (RECOVERABLE_BROWSER_ERROR_RE.test(scErrCode) || RECOVERABLE_BROWSER_ERROR_RE.test(txt));
+    if (isRecoverableRefusal && lastBrowserHwnd > 0) {
+      const tabId = typeof (args && args.tab_id) === 'string' ? args.tab_id : '';
+      sendOverlay({
+        cmd: 'show',
+        hwnd: lastBrowserHwnd,
+        label: baseLabel,
+        ttlMs: idleMs,
+        isBrowser: true,
+        expectedTitle: tabId ? (tabIdToTitle.get(tabId) || '') : '',
+      });
+      return { kind: 'tools/call', toolName };
+    }
     if (!NO_BORDER_TOOLS.has(toolName)) {
       sendOverlay({ cmd: 'hide' });
     }
     return { kind: 'tools/call', toolName };
   }
 
-  const sc = msg.result.structuredContent && typeof msg.result.structuredContent === 'object'
-    ? msg.result.structuredContent
-    : null;
-  const txt = extractResultText(msg.result);
   const parsedTxt = tryParseJson(txt);
 
   indexWindowsFromPayload(sc);
@@ -527,10 +578,17 @@ function handleServerMsg(msg) {
     if (mTarget) tid = mTarget[1];
   }
 
+  const isNavigating = toolName === 'browser_navigate';
   if (tabId && pageTitle) {
     lruSet(tabIdToTitle, tabId, pageTitle);
+  } else if (isNavigating && tabId && !pageTitle) {
+    tabIdToTitle.delete(tabId);
   }
-  const expectedTitle = pageTitle || (tabId ? (tabIdToTitle.get(tabId) || '') : '');
+  const clearExpectedTitle = isNavigating && !pageTitle;
+  const expectedTitle = clearExpectedTitle ? '' : (pageTitle || (tabId ? (tabIdToTitle.get(tabId) || '') : ''));
+  const titleGraceMs = (!pageTitle && (isNavigating || toolName === 'browser_click' || toolName === 'browser_type' || toolName === 'browser_select' || toolName === 'browser_dialog'))
+    ? 3000
+    : 0;
 
   if (!hwnd && pid) {
     hwnd = pidToHwnd.get(pid) || 0;
@@ -553,6 +611,8 @@ function handleServerMsg(msg) {
       ttlMs: idleMs,
       isBrowser: true,
       expectedTitle,
+      clearExpectedTitle,
+      titleGraceMs,
     });
   } else if (pid > 0 || browser) {
     sendOverlay({
@@ -564,6 +624,8 @@ function handleServerMsg(msg) {
       ttlMs: idleMs,
       isBrowser: true,
       expectedTitle,
+      clearExpectedTitle,
+      titleGraceMs,
     });
   }
   return { kind: 'tools/call', toolName };
@@ -676,6 +738,8 @@ function formatCompactRefLine(item, opts = {}) {
   return parts.join('|');
 }
 
+const HIGH_SIGNAL_CONTENT_ROLES = new Set(['alert', 'alertdialog', 'status', 'dialog', 'heading']);
+
 function refPriorityTier(item) {
   const role = String(item.role || item.node || '').toLowerCase();
   const actions = Array.isArray(item.actions) ? item.actions.map((a) => String(a).toLowerCase()) : [];
@@ -683,9 +747,10 @@ function refPriorityTier(item) {
   const isMain = !item.frame || item.frame === 'main';
   const isOff = String(item.visibility || '') === 'offscreen';
   const isInteractive = INTERACTIVE_ROLES.has(role);
-  if (isMain && isInteractive && !isOff) return 1;
-  if ((!isMain && isInteractive && !isOff) || (isMain && !isOff)) return 2;
-  if (isMain && isInteractive) return 3;
+  const isHighSignal = HIGH_SIGNAL_CONTENT_ROLES.has(role);
+  if (isMain && (isInteractive || isHighSignal) && !isOff) return 1;
+  if ((!isMain && (isInteractive || isHighSignal) && !isOff) || (isMain && !isOff)) return 2;
+  if (isMain && (isInteractive || isHighSignal)) return 3;
   return 4;
 }
 
@@ -695,17 +760,25 @@ function compactRefBucket(items, usedCharsRef, maxChars, reserveFooter, opts = {
   let omittedBudget = 0;
   const isFocusedZoom = Boolean(opts.isFocusedZoom);
 
-  const parentLabels = new Set();
+  // Track interactive parent positions per (frame::label) so duplicate child statictext
+  // is pruned only when adjacent (within 2 indices) rather than across distant unrelated text.
+  const parentIndicesByLabel = new Map();
   if (!isFocusedZoom) {
-    for (const item of items) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       if (!item || typeof item !== 'object') continue;
       const role = String(item.role || item.node || '').toLowerCase();
       if (!INTERACTIVE_ROLES.has(role)) continue;
       const rawName = item.name || item.label || item.text || '';
       const normName = typeof rawName === 'string' ? rawName.replace(/\s+/g, ' ').trim().toLowerCase() : '';
       if (!normName) continue;
-      const frameKey = item.frame || 'main';
-      parentLabels.add(`${frameKey}::${normName}`);
+      const key = `${item.frame || 'main'}::${normName}`;
+      let list = parentIndicesByLabel.get(key);
+      if (!list) {
+        list = [];
+        parentIndicesByLabel.set(key, list);
+      }
+      list.push(i);
     }
   }
 
@@ -719,8 +792,9 @@ function compactRefBucket(items, usedCharsRef, maxChars, reserveFooter, opts = {
         const hasOwnAction = actions.includes('upload') || actions.includes('type') || actions.includes('select');
         const rawName = item.name || item.label || item.text || '';
         const normName = typeof rawName === 'string' ? rawName.replace(/\s+/g, ' ').trim().toLowerCase() : '';
-        const frameKey = item.frame || 'main';
-        if (!hasOwnAction && normName && parentLabels.has(`${frameKey}::${normName}`)) {
+        const key = `${item.frame || 'main'}::${normName}`;
+        const parentIndices = (!hasOwnAction && normName) ? parentIndicesByLabel.get(key) : null;
+        if (parentIndices && parentIndices.some((pIdx) => Math.abs(idx - pIdx) <= 2)) {
           prunedNoise++;
           continue;
         }
@@ -900,7 +974,11 @@ function maybeMirrorStructuredContent(msg, toolName) {
     if (!sanitized) return changed;
     scJson = JSON.stringify(sanitized);
     if (scJson.length > scMaxChars) {
-      scJson = scJson.slice(0, scMaxChars) + '... [truncated]';
+      scJson = JSON.stringify({
+        _truncated: true,
+        original_chars: scJson.length,
+        preview: scJson.slice(0, Math.max(500, scMaxChars - 120)),
+      });
     }
   }
 

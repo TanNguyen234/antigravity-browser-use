@@ -162,7 +162,7 @@ Every call passes through `scripts/pre-tool-use.mjs` before reaching Chrome:
 | `AGY_BORDER_COLOR_END` | `#6366F1` | Secondary gradient border color (hex). |
 | `AGY_BORDER_BADGE` | `true` | Show discreet status badge pill (`bottom-right`, `bottom-left`, or `top-right`). |
 | `AGY_BORDER_LABEL` | `Antigravity · Chrome` | Badge label text. |
-| `AGY_BORDER_IDLE_MS` | `3500` | Auto-hide timeout (ms) after the last tool action. |
+| `AGY_BORDER_IDLE_MS` | `30000` | Auto-hide timeout (ms) after the last tool action. |
 
 ---
 

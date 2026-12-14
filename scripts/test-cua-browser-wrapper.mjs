@@ -225,6 +225,31 @@ rl.on('line', (line) => {
           },
         },
       }) + '\\n');
+    } else if (name === 'get_browser_state' && a && a.target_id && a.tab_id === 'tab-alert') {
+      const mixedRefs = [];
+      for (let k = 0; k < 210; k++) {
+        mixedRefs.push({ actions: ['click'], frame: 'main', name: 'Nav Item ' + k + ' Padding Words', ref: 'p10:' + k, role: 'link', visibility: 'in_viewport' });
+      }
+      const mixedContent = [
+        { actions: [], frame: 'main', name: 'Status Ready', ref: 'p10:c1', role: 'status', visibility: 'in_viewport' },
+        { actions: [], frame: 'main', name: 'Import', ref: 'p10:c2', role: 'statictext', visibility: 'in_viewport' },
+      ];
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          content: [{ type: 'text', text: 'semantic snapshot p10' }],
+          structuredContent: {
+            mode: 'snapshot',
+            refs: mixedRefs,
+            content_refs: mixedContent,
+            snapshot: { id: 'p10', complete: true },
+            tab_id: a.tab_id,
+            target_id: a.target_id,
+            page: { title: 'Alert Page', url: 'https://example.test/alert' },
+          },
+        },
+      }) + '\\n');
     } else if (name === 'get_browser_state' && a && a.target_id && a.tab_id) {
       const contentRefs = [];
       for (let i = 0; i < 120; i++) {
@@ -290,6 +315,16 @@ rl.on('line', (line) => {
               { tab_id: 'tab-yt', url: 'https://www.youtube.com', title: 'YouTube', active: false },
             ],
           },
+        },
+      }) + '\\n');
+    } else if (name === 'browser_click' && a && a.ref === 'p_soft_refusal') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: 'refused (browser_input_trust_unavailable): covered' }],
+          structuredContent: { effect: 'refused', error: { code: 'browser_input_trust_unavailable' } },
         },
       }) + '\\n');
     } else {
@@ -474,8 +509,23 @@ assert.ok(uploadIdx === 0, `Expected upload control prioritized first, got index
 assert.ok(importIdx > 0 && (firstOopifIdx === -1 || importIdx < firstOopifIdx), 'Expected main interactive Import button before background f:oopif text');
 console.log('[PASS] 18_oopif_editor_pruning_dedupe_and_interactive_priority');
 
-sendRpc({ jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name: 'end_session', arguments: {} } });
+sendRpc({ jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name: 'browser_click', arguments: { target_id: 'tgt-1', tab_id: 'tab-kaggle', ref: 'p_soft_refusal' } } });
 await waitForCount(20);
+console.log('[PASS] 19_soft_refusal_keeps_border_alive');
+
+sendRpc({ jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'browser_navigate', arguments: { target_id: 'tgt-1', tab_id: 'tab-kaggle', url: 'https://quoted.example' } } });
+await waitForCount(21);
+console.log('[PASS] 20_navigate_clears_stale_title_and_sets_grace');
+
+sendRpc({ jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'get_browser_state', arguments: { target_id: 'tgt-1', tab_id: 'tab-alert' } } });
+await waitForCount(22);
+const alertScJson = (responses[21].result.content || []).find((c) => c.type === 'text' && c.text.startsWith('[structuredContent]\n')).text.slice('[structuredContent]\n'.length);
+const alertSc = JSON.parse(alertScJson);
+assert.ok(alertSc.content_refs && alertSc.content_refs.some((r) => r.includes('p10:c1|status|Status Ready')), 'Expected status role preserved in content_refs');
+console.log('[PASS] 21_high_signal_content_roles_preserved');
+
+sendRpc({ jsonrpc: '2.0', id: 23, method: 'tools/call', params: { name: 'end_session', arguments: {} } });
+await waitForCount(23);
 console.log('[PASS] 12_end_session_emits_hide');
 
 child.stdin.end();
@@ -488,10 +538,12 @@ assert.ok(overlayEvents.some((e) => e.cmd === 'show' && e.hwnd === 590762 && e.l
 assert.ok(overlayEvents.some((e) => e.cmd === 'show' && e.hwnd === 601234 && e.label === 'Antigravity · Chrome'), 'Missing quoted-JSON show event for 601234');
 assert.ok(overlayEvents.some((e) => e.cmd === 'show' && e.isBrowser === true && e.expectedTitle === 'YouTube'), 'Missing tab-scoped expectedTitle=YouTube overlay event');
 assert.ok(overlayEvents.some((e) => e.cmd === 'show' && e.isBrowser === true && e.expectedTitle === 'notebook7f1e | Kaggle'), 'Missing tab-scoped expectedTitle=notebook7f1e | Kaggle overlay event from sc.page.title');
+assert.ok(overlayEvents.some((e) => e.cmd === 'show' && e.clearExpectedTitle === true && e.expectedTitle === ''), 'Expected browser_navigate to emit clearExpectedTitle=true with empty expectedTitle');
+assert.ok(overlayEvents.some((e) => e.cmd === 'show' && e.titleGraceMs === 3000), 'Expected click/navigate to emit titleGraceMs=3000');
 const hideCount = overlayEvents.filter((e) => e.cmd === 'hide').length;
-assert.ok(hideCount >= 2, `Expected >=2 hide events (tool error + end_session), got ${hideCount}`);
+assert.ok(hideCount === 2, `Expected exactly 2 hide events (hard error + end_session, NOT soft refusal), got ${hideCount}`);
 assert.ok(overlayEvents.some((e) => e.cmd === 'quit'), 'Missing quit event on EOF');
 console.log('[PASS] 13_overlay_tab_title_and_error_hide_verified');
 
 fs.rmSync(tmpDir, { recursive: true, force: true });
-console.log('SUMMARY: passed=18 failed=0');
+console.log('SUMMARY: passed=21 failed=0');

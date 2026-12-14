@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import {
   classifyExecution,
   extractBrowserUseCall,
+  extractConversationId,
   hasActiveGrant,
   isPlainObject,
 } from './grant-store.mjs';
@@ -13,7 +14,7 @@ function writeDecision(decision, reason = '') {
   process.exit(0);
 }
 
-function getDangerousUrlMatch(node, effectiveTool, argsJson) {
+function getDangerousUrlMatch(node, effectiveTool, argsJson, unparseableStringArgs = false) {
   const urlValues = [];
   const launchArgValues = [];
   function walk(cur) {
@@ -56,6 +57,11 @@ function getDangerousUrlMatch(node, effectiveTool, argsJson) {
     if (/^data:text\/html/i.test(trimmed)) return 'data:text/html';
     if (isBrowserNav && /^file:/i.test(trimmed)) return 'file:// in browser_navigate';
   }
+  for (const arg of launchArgValues) {
+    const m = arg.trim().match(/(?:^|[\s=/])(javascript|vbscript|ms-msdt|search-ms):/i);
+    if (m) return `${m[1].toLowerCase()}:`;
+    if (/(?:^|[\s=/])data:text\/html/i.test(arg.trim())) return 'data:text/html';
+  }
   if (toolLower === 'launch_app') {
     for (const arg of launchArgValues) {
       const trimmed = arg.trim();
@@ -66,8 +72,12 @@ function getDangerousUrlMatch(node, effectiveTool, argsJson) {
     }
   }
 
-  const rawMatch = argsJson.match(/(javascript:|vbscript:|data:text\/html|ms-msdt:|search-ms:)/i);
-  if (rawMatch) return rawMatch[1].toLowerCase();
+  const allowStructuredRawFallback =
+    unparseableStringArgs || (!isPlainObject(node) && !Array.isArray(node));
+  if (allowStructuredRawFallback) {
+    const rawMatch = argsJson.match(/(javascript:|vbscript:|data:text\/html|ms-msdt:|search-ms:)/i);
+    if (rawMatch) return rawMatch[1].toLowerCase();
+  }
   return null;
 }
 
@@ -78,9 +88,12 @@ const STRICT_GLOBAL_SENSITIVE_PATTERNS = [
   /administrator:\s*(command\s*prompt|windows\s*powershell|cmd|powershell)/i,
 ];
 
+// Explicit public market data / official testnet / dev-doc hostnames that should not be falsely blocked
+const BENIGN_PUBLIC_DATA_HOST_RE = /^(?:data|data-stream|testnet|developers)\.binance\.(?:vision|com)$/i;
+
 // Banking / payment / crypto wallet domains (hostname-scoped so benign searches are not false-denied)
 const TARGET_SCOPED_SENSITIVE_PATTERNS = [
-  /\b(vietcombank|vcb\s*digibank|techcombank|mbbank|mb\s*bank|acb\b|bidv\b|vietinbank|tpbank|vpbank|sacombank|agribank|momo\b|zalopay|vnpay|paypal|stripe\s*dashboard|binance|okx\b|bybit|metamask|phantom\b|rabby\b|ledger\s*live|trezor|exodus)\b/i,
+  /\b(vietcombank|vcb\s*digibank|techcombank|mbbank|mb\s*bank|acb\b|bidv\b|vietinbank|tpbank|vpbank|sacombank|agribank|hdbank|ocb|vib|shb|seabank|msb|eximbank|timo|cake\.vn|momo\b|zalopay|vnpay|vnpayment|shopeepay|paypal|wise\.com|payoneer|(?:dashboard|checkout|billing)\.stripe\.com|\bstripe\s*dashboard\b|pay\.google\.com|payments\.google\.com|binance|coinbase|kraken|kucoin|bitget|mexc|okx\b|bybit|metamask|phantom\b|rabby\b|ledger\s*live|trezor|exodus)\b/i,
 ];
 
 const TARGET_FIELD_KEYS = new Set([
@@ -97,8 +110,9 @@ function extractTargetSurfaceText(node, effectiveTool, fallbackRaw) {
     if (!t) return;
     try {
       const u = new URL(t);
-      if (u.hostname) parts.push(u.hostname);
-      else parts.push(t);
+      if (u.hostname) {
+        if (!BENIGN_PUBLIC_DATA_HOST_RE.test(u.hostname)) parts.push(u.hostname);
+      } else parts.push(t);
     } catch {
       parts.push(t);
     }
@@ -196,7 +210,7 @@ try {
     }
   }
 
-  const dangerousUrl = getDangerousUrlMatch(parsedArgs, effectiveTool, argsJson);
+  const dangerousUrl = getDangerousUrlMatch(parsedArgs, effectiveTool, argsJson, unparseableStringArgs);
   if (dangerousUrl) {
     writeDecision('deny', `Blocked by Browser-Use PreToolUse gate: dangerous URL [${dangerousUrl}] is prohibited.`);
   }
@@ -213,7 +227,7 @@ try {
   }
 
   // Tier 3: Once-per-conversation approval
-  if (hasActiveGrant(payload.conversationId)) {
+  if (hasActiveGrant(extractConversationId(payload))) {
     writeDecision('allow');
   }
 

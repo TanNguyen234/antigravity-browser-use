@@ -12,6 +12,34 @@ export function getGrantDir() {
   return path.join(os.tmpdir(), 'agy-browser-use-grants');
 }
 
+export function extractConversationId(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  if (typeof payload.conversationId === 'string' && payload.conversationId) return payload.conversationId;
+  if (typeof payload.conversation_id === 'string' && payload.conversation_id) return payload.conversation_id;
+  return '';
+}
+
+export function isFailedToolResult(payload) {
+  if (!payload || typeof payload !== 'object') return true;
+  if (payload.error) return true;
+  const res = payload.result || payload.toolResult || payload.output;
+  if (res && typeof res === 'object') {
+    if (res.isError === true) return true;
+    const sc = res.structuredContent;
+    if (sc && typeof sc === 'object') {
+      if (sc.status === 'refused' || sc.effect === 'refused' || sc.error || sc.refusal) return true;
+    }
+    if (Array.isArray(res.content)) {
+      for (const item of res.content) {
+        if (item && typeof item.text === 'string' && /^\s*refused\s*\(/i.test(item.text)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export function sanitizeConvId(convId) {
   if (typeof convId !== 'string') return null;
   const cleaned = convId.replace(/[^a-zA-Z0-9_-]/g, '');

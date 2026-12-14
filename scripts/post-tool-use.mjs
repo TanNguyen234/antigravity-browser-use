@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import {
   classifyExecution,
   extractBrowserUseCall,
+  extractConversationId,
+  isFailedToolResult,
   recordGrant,
 } from './grant-store.mjs';
 
@@ -14,7 +16,7 @@ try {
   }
 
   const payload = JSON.parse(payloadText);
-  if (payload.error) {
+  if (isFailedToolResult(payload)) {
     process.stdout.write('{}');
     process.exit(0);
   }
@@ -27,7 +29,7 @@ try {
 
   const cls = classifyExecution(extracted.effectiveTool);
   if (!cls.isReadOnly) {
-    recordGrant(payload.conversationId);
+    recordGrant(extractConversationId(payload));
   }
 } catch {
   // Never break tool completion

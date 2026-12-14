@@ -22,6 +22,8 @@ namespace AgyBorderOverlay
 {
     internal static class Native
     {
+        public const int GWL_EXSTYLE = -20;
+        public const int WS_EX_TOPMOST = 0x00000008;
         public const int WS_EX_LAYERED = 0x00080000;
         public const int WS_EX_TRANSPARENT = 0x00000020;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -63,6 +65,9 @@ namespace AgyBorderOverlay
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
@@ -214,6 +219,125 @@ namespace AgyBorderOverlay
                 }
             }
             return sb.ToString();
+        }
+
+        private static int SkipWhitespace(string s, int i)
+        {
+            while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
+            return i;
+        }
+
+        private static string ReadQuotedString(string s, ref int i)
+        {
+            i++; // skip opening quote
+            StringBuilder sb = new StringBuilder();
+            while (i < s.Length)
+            {
+                char c = s[i++];
+                if (c == '"') return sb.ToString();
+                if (c == '\\' && i < s.Length)
+                {
+                    char n = s[i++];
+                    switch (n)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (i + 3 < s.Length)
+                            {
+                                int code;
+                                if (int.TryParse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                                {
+                                    sb.Append((char)code);
+                                    i += 4;
+                                    break;
+                                }
+                            }
+                            sb.Append(n);
+                            break;
+                        default:
+                            sb.Append(n);
+                            break;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static void SkipCompositeValue(string s, ref int i)
+        {
+            int depth = 0;
+            bool inStr = false;
+            while (i < s.Length)
+            {
+                char c = s[i++];
+                if (inStr)
+                {
+                    if (c == '\\' && i < s.Length) { i++; continue; }
+                    if (c == '"') inStr = false;
+                    continue;
+                }
+                if (c == '"') { inStr = true; continue; }
+                if (c == '{' || c == '[') depth++;
+                else if (c == '}' || c == ']')
+                {
+                    depth--;
+                    if (depth <= 0) return;
+                }
+            }
+        }
+
+        public static Dictionary<string, string> ParseFlatObject(string json)
+        {
+            Dictionary<string, string> dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(json)) return dict;
+            int i = SkipWhitespace(json, 0);
+            if (i >= json.Length || json[i] != '{') return dict;
+            i++;
+
+            while (i < json.Length)
+            {
+                i = SkipWhitespace(json, i);
+                if (i >= json.Length || json[i] == '}') break;
+                if (json[i] == ',') { i++; continue; }
+                if (json[i] != '"') break;
+
+                string key = ReadQuotedString(json, ref i);
+                i = SkipWhitespace(json, i);
+                if (i >= json.Length || json[i] != ':') break;
+                i = SkipWhitespace(json, i + 1);
+                if (i >= json.Length) break;
+
+                string val = "";
+                char vc = json[i];
+                if (vc == '"')
+                {
+                    val = ReadQuotedString(json, ref i);
+                }
+                else if (vc == '{' || vc == '[')
+                {
+                    SkipCompositeValue(json, ref i);
+                    continue;
+                }
+                else
+                {
+                    int start = i;
+                    while (i < json.Length && json[i] != ',' && json[i] != '}') i++;
+                    val = json.Substring(start, i - start).Trim();
+                }
+                dict[key] = val;
+            }
+            return dict;
         }
     }
 
@@ -472,13 +596,15 @@ namespace AgyBorderOverlay
                             g.FillEllipse(dotHalo, dotCx - 4.8f, dotCy - 4.8f, 9.6f, 9.6f);
                             g.FillEllipse(dotCore, dotCx - 2.6f, dotCy - 2.6f, 5.2f, 5.2f);
 
-                            StringFormat sf = new StringFormat();
-                            sf.Alignment = StringAlignment.Near;
-                            sf.LineAlignment = StringAlignment.Center;
-                            sf.Trimming = StringTrimming.EllipsisCharacter;
-                            sf.FormatFlags = StringFormatFlags.NoWrap;
-                            RectangleF textRect = new RectangleF(pillRect.Left + 18f, pillRect.Top - 0.5f, pillRect.Width - 22f, pillRect.Height);
-                            g.DrawString(label, font, textBrush, textRect, sf);
+                            using (StringFormat sf = new StringFormat())
+                            {
+                                sf.Alignment = StringAlignment.Near;
+                                sf.LineAlignment = StringAlignment.Center;
+                                sf.Trimming = StringTrimming.EllipsisCharacter;
+                                sf.FormatFlags = StringFormatFlags.NoWrap;
+                                RectangleF textRect = new RectangleF(pillRect.Left + 18f, pillRect.Top - 0.5f, pillRect.Width - 22f, pillRect.Height);
+                                g.DrawString(label, font, textBrush, textRect, sf);
+                            }
                         }
                     }
                 }
@@ -496,6 +622,7 @@ namespace AgyBorderOverlay
         private string _expectedTitle = "";
         private bool _isBrowser = false;
         private DateTime _hideDeadline = DateTime.MinValue;
+        private DateTime _titleGraceUntil = DateTime.MinValue;
         private bool _visibleNow = false;
 
         // Cached render state to guarantee 0% bitmap allocations during idle ticks
@@ -592,8 +719,12 @@ namespace AgyBorderOverlay
                 guard++;
                 if (cur != selfHandle && Native.IsWindowVisible(cur) && !Native.IsIconic(cur) && !IsWindowCloaked(cur))
                 {
-                    // Skip tiny/tool/owned helper windows
-                    if (Native.GetWindow(cur, Native.GW_OWNER) == IntPtr.Zero)
+                    int exStyle = Native.GetWindowLong(cur, Native.GWL_EXSTYLE);
+                    bool isPassiveOverlay =
+                        (exStyle & (Native.WS_EX_TRANSPARENT | Native.WS_EX_TOOLWINDOW)) != 0 ||
+                        ((exStyle & Native.WS_EX_LAYERED) != 0 && (exStyle & Native.WS_EX_NOACTIVATE) != 0);
+                    // Skip tiny/tool/owned/click-through overlay windows (e.g. sibling glass borders, Game Bar)
+                    if (!isPassiveOverlay && Native.GetWindow(cur, Native.GW_OWNER) == IntPtr.Zero)
                     {
                         Native.RECT r;
                         if (TryGetWindowBounds(cur, out r))
@@ -696,7 +827,16 @@ namespace AgyBorderOverlay
             return bestHwnd;
         }
 
-        public void ShowForWindow(long hwndVal, int pid, string processName, string label, int ttlMs, bool isBrowser, string expectedTitle)
+        public void ShowForWindow(
+            long hwndVal,
+            int pid,
+            string processName,
+            string label,
+            int ttlMs,
+            bool isBrowser,
+            string expectedTitle,
+            bool clearExpectedTitle,
+            int titleGraceMs)
         {
             if (this.IsDisposed) return;
             IntPtr hwnd = hwndVal > 0 ? new IntPtr(hwndVal) : IntPtr.Zero;
@@ -710,20 +850,25 @@ namespace AgyBorderOverlay
                 HideNow();
                 return;
             }
+            bool targetChanged = (_targetHwnd != IntPtr.Zero && _targetHwnd != hwnd);
             _targetHwnd = hwnd;
             _activeLabel = string.IsNullOrEmpty(label) ? _cfg.DefaultLabel : label;
             _isBrowser = isBrowser;
-            if (isBrowser)
-            {
-                // Keep previous expectedTitle if this command did not supply a newer one for the same window
-                if (!string.IsNullOrEmpty(expectedTitle))
-                {
-                    _expectedTitle = expectedTitle;
-                }
-            }
-            else
+            if (!isBrowser || targetChanged || clearExpectedTitle)
             {
                 _expectedTitle = "";
+            }
+            if (isBrowser && !string.IsNullOrEmpty(expectedTitle))
+            {
+                _expectedTitle = expectedTitle;
+            }
+            if (titleGraceMs > 0)
+            {
+                _titleGraceUntil = DateTime.UtcNow.AddMilliseconds(titleGraceMs);
+            }
+            else if (!string.IsNullOrEmpty(_expectedTitle))
+            {
+                _titleGraceUntil = DateTime.MinValue;
             }
             _hideDeadline = DateTime.UtcNow.AddMilliseconds(Math.Max(500, ttlMs));
             if (!_timer.Enabled) _timer.Start();
@@ -743,6 +888,7 @@ namespace AgyBorderOverlay
         {
             _targetHwnd = IntPtr.Zero;
             _expectedTitle = "";
+            _titleGraceUntil = DateTime.MinValue;
             _isBrowser = false;
             if (_timer.Enabled) _timer.Stop();
             SuspendVisual();
@@ -761,12 +907,26 @@ namespace AgyBorderOverlay
         private void AlignZOrderAboveTarget()
         {
             if (!this.IsHandleCreated || _targetHwnd == IntPtr.Zero) return;
-            IntPtr prev = Native.GetWindow(_targetHwnd, Native.GW_HWNDPREV);
-            if (prev == this.Handle)
+            IntPtr cur = Native.GetWindow(_targetHwnd, Native.GW_HWNDPREV);
+            if (cur == this.Handle)
             {
                 return; // Already sitting immediately above _targetHwnd
             }
-            IntPtr insertAfter = (prev == IntPtr.Zero) ? Native.HWND_TOP : prev;
+            int guard = 0;
+            while (cur != IntPtr.Zero && guard < 64)
+            {
+                guard++;
+                if (cur != this.Handle)
+                {
+                    int exStyle = Native.GetWindowLong(cur, Native.GWL_EXSTYLE);
+                    if ((exStyle & Native.WS_EX_TOPMOST) == 0)
+                    {
+                        break;
+                    }
+                }
+                cur = Native.GetWindow(cur, Native.GW_HWNDPREV);
+            }
+            IntPtr insertAfter = (cur == IntPtr.Zero) ? Native.HWND_TOP : cur;
             Native.SetWindowPos(
                 this.Handle,
                 insertAfter,
@@ -794,8 +954,8 @@ namespace AgyBorderOverlay
                 }
             }
 
-            // Browser tab gate: hide immediately when user switches to a different Chrome tab!
-            if (_isBrowser && !string.IsNullOrEmpty(_expectedTitle))
+            // Browser tab gate: hide immediately when user switches to a different Chrome tab (after SPA navigation grace)!
+            if (_isBrowser && !string.IsNullOrEmpty(_expectedTitle) && DateTime.UtcNow >= _titleGraceUntil)
             {
                 string curTitle = GetWindowTitle(_targetHwnd);
                 if (!TabTitleMatcher.TitlesMatch(curTitle, _expectedTitle))
@@ -907,24 +1067,59 @@ namespace AgyBorderOverlay
 
     internal static class Program
     {
-        private static readonly Regex CmdRe = new Regex("\"cmd\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase);
-        private static readonly Regex HwndRe = new Regex("\"hwnd\"\\s*:\\s*(\\d+)", RegexOptions.IgnoreCase);
-        private static readonly Regex PidRe = new Regex("\"pid\"\\s*:\\s*(\\d+)", RegexOptions.IgnoreCase);
-        private static readonly Regex ProcNameRe = new Regex("\"processName\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"", RegexOptions.IgnoreCase);
-        private static readonly Regex TtlRe = new Regex("\"ttlMs\"\\s*:\\s*(\\d+)", RegexOptions.IgnoreCase);
-        private static readonly Regex LabelRe = new Regex("\"label\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"", RegexOptions.IgnoreCase);
-        private static readonly Regex IsBrowserRe = new Regex("\"isBrowser\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
-        private static readonly Regex ExpectedTitleRe = new Regex("\"expectedTitle\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"", RegexOptions.IgnoreCase);
+        private static int ParseIntField(Dictionary<string, string> fields, string key, int fallback)
+        {
+            string raw;
+            int parsed;
+            if (fields.TryGetValue(key, out raw) && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+            {
+                return parsed;
+            }
+            return fallback;
+        }
+
+        private static long ParseLongField(Dictionary<string, string> fields, string key, long fallback)
+        {
+            string raw;
+            long parsed;
+            if (fields.TryGetValue(key, out raw) && long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+            {
+                return parsed;
+            }
+            return fallback;
+        }
+
+        private static bool ParseBoolField(Dictionary<string, string> fields, string key, bool fallback)
+        {
+            string raw;
+            if (fields.TryGetValue(key, out raw))
+            {
+                if (raw.Equals("true", StringComparison.OrdinalIgnoreCase)) return true;
+                if (raw.Equals("false", StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            return fallback;
+        }
 
         private static int RunSelfTest(string outFile)
         {
             OverlayConfig cfg = OverlayConfig.LoadFromEnv();
 
-            // 1. JSON unescape safety (Windows paths, unicode escapes, malformed backslashes)
+            // 1. JSON unescape + spoof-resistant flat object parser tests
             string u1 = JsonUtil.UnescapeJsonString("C:\\\\Users\\\\Demo \\u00b7 Chrome");
-            if (u1 != "C:\\Users\\Demo \u00b7 Chrome")
+            Dictionary<string, string> spoofTest = JsonUtil.ParseFlatObject(
+                "{\"cmd\":\"show\",\"hwnd\":12345,\"ttlMs\":30000,\"isBrowser\":true,\"clearExpectedTitle\":true,\"titleGraceMs\":2500,\"expectedTitle\":\"Evil \\\",\\\"cmd\\\":\\\"hide\\\",\\\"ttlMs\\\":1 Page\",\"nested\":{\"cmd\":\"hide\"}}"
+            );
+            string parsedCmd;
+            string parsedTtl;
+            string parsedTitle;
+            if (u1 != "C:\\Users\\Demo \u00b7 Chrome" ||
+                !spoofTest.TryGetValue("cmd", out parsedCmd) || parsedCmd != "show" ||
+                !spoofTest.TryGetValue("ttlMs", out parsedTtl) || parsedTtl != "30000" ||
+                !spoofTest.TryGetValue("expectedTitle", out parsedTitle) || parsedTitle.IndexOf("\"cmd\":\"hide\"", StringComparison.Ordinal) < 0 ||
+                !ParseBoolField(spoofTest, "clearExpectedTitle", false) ||
+                ParseIntField(spoofTest, "titleGraceMs", 0) != 2500)
             {
-                if (!string.IsNullOrEmpty(outFile)) File.WriteAllText(outFile, "FAIL_JSON_UNESCAPE");
+                if (!string.IsNullOrEmpty(outFile)) File.WriteAllText(outFile, "FAIL_JSON_PARSER");
                 return 1;
             }
 
@@ -982,9 +1177,10 @@ namespace AgyBorderOverlay
                     {
                         line = line.Trim();
                         if (line.Length == 0) continue;
-                        Match cm = CmdRe.Match(line);
-                        if (!cm.Success) continue;
-                        string cmd = cm.Groups[1].Value.ToLowerInvariant();
+                        Dictionary<string, string> fields = JsonUtil.ParseFlatObject(line);
+                        string rawCmd;
+                        if (!fields.TryGetValue("cmd", out rawCmd) || string.IsNullOrEmpty(rawCmd)) continue;
+                        string cmd = rawCmd.ToLowerInvariant();
 
                         if (cmd == "quit")
                         {
@@ -996,29 +1192,37 @@ namespace AgyBorderOverlay
                         }
                         else if (cmd == "show")
                         {
-                            Match hm = HwndRe.Match(line);
-                            long hwnd = 0;
-                            if (hm.Success) long.TryParse(hm.Groups[1].Value, out hwnd);
-                            int pid = 0;
-                            Match pm = PidRe.Match(line);
-                            if (pm.Success) int.TryParse(pm.Groups[1].Value, out pid);
-                            string procName = "";
-                            Match pnm = ProcNameRe.Match(line);
-                            if (pnm.Success) procName = JsonUtil.UnescapeJsonString(pnm.Groups[1].Value);
-                            int ttl = 4000;
-                            Match tm = TtlRe.Match(line);
-                            if (tm.Success) int.TryParse(tm.Groups[1].Value, out ttl);
-                            string label = cfg.DefaultLabel;
-                            Match lm = LabelRe.Match(line);
-                            if (lm.Success) label = JsonUtil.UnescapeJsonString(lm.Groups[1].Value);
-                            bool isBrowser = false;
-                            Match bm = IsBrowserRe.Match(line);
-                            if (bm.Success) isBrowser = bm.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
-                            string expectedTitle = "";
-                            Match em = ExpectedTitleRe.Match(line);
-                            if (em.Success) expectedTitle = JsonUtil.UnescapeJsonString(em.Groups[1].Value);
+                            long hwnd = ParseLongField(fields, "hwnd", 0);
+                            int pid = ParseIntField(fields, "pid", 0);
+                            string procName;
+                            if (!fields.TryGetValue("processName", out procName)) procName = "";
+                            int ttl = ParseIntField(fields, "ttlMs", 30000);
+                            string label;
+                            if (!fields.TryGetValue("label", out label) || string.IsNullOrEmpty(label)) label = cfg.DefaultLabel;
+                            bool isBrowser = ParseBoolField(fields, "isBrowser", false);
+                            string expectedTitle;
+                            if (!fields.TryGetValue("expectedTitle", out expectedTitle)) expectedTitle = "";
+                            bool clearExpectedTitle = ParseBoolField(fields, "clearExpectedTitle", false);
+                            int titleGraceMs = ParseIntField(fields, "titleGraceMs", 0);
 
-                            try { form.BeginInvoke((MethodInvoker)delegate { form.ShowForWindow(hwnd, pid, procName, label, ttl, isBrowser, expectedTitle); }); } catch { }
+                            try
+                            {
+                                form.BeginInvoke((MethodInvoker)delegate
+                                {
+                                    form.ShowForWindow(
+                                        hwnd,
+                                        pid,
+                                        procName,
+                                        label,
+                                        ttl,
+                                        isBrowser,
+                                        expectedTitle,
+                                        clearExpectedTitle,
+                                        titleGraceMs
+                                    );
+                                });
+                            }
+                            catch { }
                         }
                     }
                 }

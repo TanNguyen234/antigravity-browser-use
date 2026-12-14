@@ -159,7 +159,7 @@ Mọi lệnh đều đi qua `scripts/pre-tool-use.mjs` trước khi gửi tới 
 | `AGY_BORDER_COLOR_END` | `#6366F1` | Màu kết thúc của viền gradient (hex). |
 | `AGY_BORDER_BADGE` | `true` | Hiện nhãn trạng thái nhỏ gọn (`bottom-right`, `bottom-left`, `top-right`). |
 | `AGY_BORDER_LABEL` | `Antigravity · Chrome` | Chữ hiển thị trên nhãn viền. |
-| `AGY_BORDER_IDLE_MS` | `3500` | Tự ẩn viền sau khoảng thời gian chờ (ms). |
+| `AGY_BORDER_IDLE_MS` | `30000` | Tự ẩn viền sau khoảng thời gian chờ (ms). |
 
 ---
 
