@@ -9,10 +9,162 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wrapperPath = path.join(__dirname, 'cua-browser-wrapper.mjs');
 
+import http from 'node:http';
+import crypto from 'node:crypto';
+
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cua-browser-wrapper-test-'));
 const mockCuaPath = path.join(tmpDir, 'mock-cua.mjs');
 const mockOverlayPath = path.join(tmpDir, 'mock-overlay.mjs');
 const overlayLogPath = path.join(tmpDir, 'overlay-log.jsonl');
+const mockUploadFile = path.join(tmpDir, 'test-avatar.png');
+fs.writeFileSync(mockUploadFile, Buffer.from('fake-png-bytes'));
+const mockPortFile = path.join(tmpDir, 'DevToolsActivePort');
+const cdpCalls = [];
+
+const mockBrowserPortFile = path.join(tmpDir, 'DevToolsActivePort-browser-ws');
+const cdpBrowserCalls = [];
+
+const cdpBrowserServer = http.createServer((req, res) => {
+  // Chrome 136+ chrome://inspect/#remote-debugging returns 404 on /json/list
+  res.writeHead(404); res.end();
+});
+cdpBrowserServer.on('upgrade', (req, socket) => {
+  socket.on('error', () => {});
+  const key = req.headers['sec-websocket-key'];
+  const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  const sendJson = (obj) => {
+    const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+    const hdr = payload.length < 126
+      ? Buffer.from([0x81, payload.length])
+      : Buffer.from([0x81, 126, (payload.length >> 8) & 255, payload.length & 255]);
+    socket.write(Buffer.concat([hdr, payload]));
+  };
+  let bufWs = Buffer.alloc(0);
+  socket.on('data', (chunk) => {
+    bufWs = Buffer.concat([bufWs, chunk]);
+    while (bufWs.length >= 2) {
+      const opcode = bufWs[0] & 0x0f;
+      if (opcode === 0x08) { socket.end(); return; }
+      const masked = (bufWs[1] & 0x80) !== 0;
+      let len = bufWs[1] & 0x7f;
+      let offset = 2;
+      if (len === 126) { if (bufWs.length < 4) return; len = bufWs.readUInt16BE(2); offset = 4; }
+      const maskLen = masked ? 4 : 0;
+      if (bufWs.length < offset + maskLen + len) return;
+      const mask = masked ? bufWs.subarray(offset, offset + 4) : null;
+      const data = Buffer.from(bufWs.subarray(offset + maskLen, offset + maskLen + len));
+      if (mask) for (let i = 0; i < data.length; i++) data[i] ^= mask[i % 4];
+      bufWs = bufWs.subarray(offset + maskLen + len);
+      const msg = JSON.parse(data.toString('utf8'));
+      cdpBrowserCalls.push(msg);
+      if (msg.method === 'Target.getTargets') {
+        sendJson({
+          id: msg.id,
+          result: {
+            targetInfos: [
+              { targetId: 'page-gh', type: 'page', url: 'https://github.com/settings/profile', title: 'Your profile' },
+              { targetId: 'page-fb', type: 'page', url: 'https://www.facebook.com', title: 'Facebook' },
+            ],
+          },
+        });
+      } else if (msg.method === 'Target.attachToTarget') {
+        sendJson({ id: msg.id, result: { sessionId: 'sess-gh-1' } });
+      } else if (msg.method === 'Runtime.evaluate') {
+        sendJson({
+          id: msg.id,
+          sessionId: msg.sessionId,
+          result: {
+            result: {
+              value: JSON.stringify([
+                { idx: 0, id: 'avatar_upload', accept: '.png,.jpg,.jpeg', inDialog: true, formCount: 1 },
+              ]),
+            },
+          },
+        });
+      } else if (msg.method === 'DOM.getDocument') {
+        sendJson({ id: msg.id, sessionId: msg.sessionId, result: { root: { nodeId: 1 } } });
+      } else if (msg.method === 'DOM.querySelectorAll') {
+        sendJson({ id: msg.id, sessionId: msg.sessionId, result: { nodeIds: [303] } });
+      } else if (msg.method === 'DOM.setFileInputFiles') {
+        sendJson({ id: msg.id, sessionId: msg.sessionId, result: {} });
+      } else {
+        sendJson({ id: msg.id, result: {} });
+      }
+    }
+  });
+});
+await new Promise((r) => cdpBrowserServer.listen(0, '127.0.0.1', r));
+fs.writeFileSync(mockBrowserPortFile, `${cdpBrowserServer.address().port}\n/devtools/browser/test-136\n`, 'utf8');
+
+// Tiny loopback mock CDP HTTP + RFC6455 WebSocket server (zero npm deps)
+const cdpServer = http.createServer((req, res) => {
+  if (req.url === '/json/list') {
+    const port = cdpServer.address().port;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify([
+      { id: 't-gh', type: 'page', url: 'https://github.com/settings/profile', title: 'Your profile', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/t-gh` },
+      { id: 't-fb', type: 'page', url: 'https://www.facebook.com', title: 'Facebook', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/t-fb` },
+    ]));
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+cdpServer.on('upgrade', (req, socket) => {
+  const key = req.headers['sec-websocket-key'];
+  const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  const sendJson = (obj) => {
+    const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+    const hdr = payload.length < 126
+      ? Buffer.from([0x81, payload.length])
+      : Buffer.from([0x81, 126, (payload.length >> 8) & 255, payload.length & 255]);
+    socket.write(Buffer.concat([hdr, payload]));
+  };
+  let bufWs = Buffer.alloc(0);
+  socket.on('data', (chunk) => {
+    bufWs = Buffer.concat([bufWs, chunk]);
+    while (bufWs.length >= 2) {
+      const opcode = bufWs[0] & 0x0f;
+      if (opcode === 0x08) { socket.end(); return; }
+      const masked = (bufWs[1] & 0x80) !== 0;
+      let len = bufWs[1] & 0x7f;
+      let offset = 2;
+      if (len === 126) { if (bufWs.length < 4) return; len = bufWs.readUInt16BE(2); offset = 4; }
+      const maskLen = masked ? 4 : 0;
+      if (bufWs.length < offset + maskLen + len) return;
+      const mask = masked ? bufWs.subarray(offset, offset + 4) : null;
+      const data = Buffer.from(bufWs.subarray(offset + maskLen, offset + maskLen + len));
+      if (mask) for (let i = 0; i < data.length; i++) data[i] ^= mask[i % 4];
+      bufWs = bufWs.subarray(offset + maskLen + len);
+      const msg = JSON.parse(data.toString('utf8'));
+      cdpCalls.push(msg);
+      if (msg.method === 'Runtime.evaluate') {
+        sendJson({
+          id: msg.id,
+          result: {
+            result: {
+              value: JSON.stringify([
+                { idx: 0, id: 'other_file', accept: '.pdf', inDialog: false, formCount: 1 },
+                { idx: 1, id: 'avatar_upload', accept: '.png,.jpg,.jpeg', inDialog: true, formCount: 1 },
+              ]),
+            },
+          },
+        });
+      } else if (msg.method === 'DOM.getDocument') {
+        sendJson({ id: msg.id, result: { root: { nodeId: 1 } } });
+      } else if (msg.method === 'DOM.querySelectorAll') {
+        sendJson({ id: msg.id, result: { nodeIds: [101, 202] } });
+      } else if (msg.method === 'DOM.setFileInputFiles') {
+        sendJson({ id: msg.id, result: {} });
+      } else {
+        sendJson({ id: msg.id, result: {} });
+      }
+    }
+  });
+});
+await new Promise((r) => cdpServer.listen(0, '127.0.0.1', r));
+fs.writeFileSync(mockPortFile, `${cdpServer.address().port}\n/devtools/browser/test\n`, 'utf8');
 
 fs.writeFileSync(mockCuaPath, `
 import readline from 'node:readline';
@@ -250,6 +402,31 @@ rl.on('line', (line) => {
           },
         },
       }) + '\\n');
+    } else if (name === 'get_browser_state' && a && a.target_id && a.tab_id === 'tab-query-opts') {
+      const optRefs = [
+        { actions: ['click', 'pointer'], frame: 'main', name: 'Add a link', ref: 'p11:0', role: 'menuitem', visibility: 'in_viewport' },
+        { actions: ['type', 'pointer'], frame: 'main', name: 'Headline', ref: 'p11:1', role: 'textbox', visibility: 'in_viewport', value: 'AI Engineer (Intern/Fresher) | Hybrid RAG, Multi-Agent & Edge Computer Vision (OCR/ONNX) | PyTorch · LangGraph · FastAPI · Qdrant · MCP Tooling' },
+        { actions: ['click', 'pointer'], frame: 'main', name: 'Save', ref: 'p11:2', role: 'button', visibility: 'in_viewport' },
+      ];
+      for (let i = 0; i < 30; i++) {
+        optRefs.push({ actions: ['click'], frame: 'main', name: 'Language Option ' + i, ref: 'p11:opt' + i, role: 'option', visibility: 'in_viewport' });
+      }
+      optRefs.push({ actions: ['click'], frame: 'main', name: 'Link Option Match', ref: 'p11:opt_match', role: 'option', visibility: 'in_viewport' });
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          content: [{ type: 'text', text: 'semantic snapshot p11' }],
+          structuredContent: {
+            mode: 'snapshot',
+            refs: optRefs,
+            snapshot: { id: 'p11', complete: true, scope: 'query' },
+            tab_id: a.tab_id,
+            target_id: a.target_id,
+            page: { title: 'LinkedIn Test', url: 'https://www.linkedin.com/in/test/' },
+          },
+        },
+      }) + '\\n');
     } else if (name === 'get_browser_state' && a && a.target_id && a.tab_id) {
       const contentRefs = [];
       for (let i = 0; i < 120; i++) {
@@ -300,6 +477,25 @@ rl.on('line', (line) => {
           },
         },
       }) + '\\n');
+    } else if (name === 'get_browser_state' && a && a.pid === 8100 && a.window_id === 590762 && a.mode_test === 'approved') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          content: [{ type: 'text', text: 'bound target tgt-approved' }],
+          structuredContent: {
+            mode: 'bind',
+            target_id: 'tgt-approved',
+            binding_quality: 'exact',
+            mutation_allowed: true,
+            endpoint_access_class: 'existing_profile_approved',
+            tabs: [
+              { tab_id: 'tab-fb', url: 'https://www.facebook.com', title: 'Facebook', active: true },
+              { tab_id: 'tab-gh', url: 'https://github.com/settings/profile', title: 'Your profile', active: false },
+            ],
+          },
+        },
+      }) + '\\n');
     } else if (name === 'get_browser_state') {
       process.stdout.write(JSON.stringify({
         jsonrpc: '2.0',
@@ -323,8 +519,17 @@ rl.on('line', (line) => {
         id: req.id,
         result: {
           isError: true,
-          content: [{ type: 'text', text: 'refused (browser_input_trust_unavailable): covered' }],
-          structuredContent: { effect: 'refused', error: { code: 'browser_input_trust_unavailable' } },
+          content: [{ type: 'text', text: 'refused (browser_input_trust_unavailable): the ref trusted input point does not hit the ref element (another element covers it), so a trusted event would land elsewhere; nothing was sent.\\nNext: Trusted browser input is not available right now. Read the page again with get_browser_state and retry once, or act through the accessibility tree. Foreground delivery only if the user allows the window to come forward.' }],
+          structuredContent: { effect: 'refused', error: { code: 'browser_input_trust_unavailable' }, hint: 'long boilerplate' },
+        },
+      }) + '\\n');
+    } else if (name === 'browser_set_input_files' && a && a.ref === 'p_hidden_upload') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          content: [{ type: 'text', text: 'refused (browser_action_unavailable): the semantic ref is not a file-upload control' }],
+          structuredContent: { status: 'refused', refusal: { code: 'browser_action_unavailable', message: 'the semantic ref is not a file-upload control' } },
         },
       }) + '\\n');
     } else {
@@ -358,6 +563,7 @@ const child = spawn(process.execPath, [wrapperPath, 'mcp', '--grant', 'existing-
     AGY_BORDER_LABEL: 'Antigravity · Chrome',
     AGY_BORDER_IDLE_MS: '3500',
     AGY_COMPACT_TOOLS: 'true',
+    AGY_CDP_PORT_FILE: mockPortFile,
     TEST_OVERLAY_LOG: overlayLogPath,
   },
 });
@@ -524,13 +730,95 @@ const alertSc = JSON.parse(alertScJson);
 assert.ok(alertSc.content_refs && alertSc.content_refs.some((r) => r.includes('p10:c1|status|Status Ready')), 'Expected status role preserved in content_refs');
 console.log('[PASS] 21_high_signal_content_roles_preserved');
 
-sendRpc({ jsonrpc: '2.0', id: 23, method: 'tools/call', params: { name: 'end_session', arguments: {} } });
+sendRpc({ jsonrpc: '2.0', id: 23, method: 'tools/call', params: { name: 'get_browser_state', arguments: { target_id: 'tgt-1', tab_id: 'tab-query-opts', query: 'Add a link|Headline|Save' } } });
 await waitForCount(23);
+const qScJson = (responses[22].result.content || []).find((c) => c.type === 'text' && c.text.startsWith('[structuredContent]\n')).text.slice('[structuredContent]\n'.length);
+const qSc = JSON.parse(qScJson);
+assert.ok(!qSc.refs.some((r) => r.includes('Language Option 0')), 'Expected unrelated <option> nodes pruned during query mode');
+assert.ok(qSc.refs.some((r) => r.includes('Link Option Match')), 'Expected matching <option> node preserved during query mode');
+assert.ok(qSc.refs.some((r) => r.includes('MCP Tooling')), 'Expected textbox value NOT truncated at 80 chars during query mode');
+console.log('[PASS] 22_query_prunes_unrelated_options_and_expands_textbox_valMax');
+
+const softRefusalText = (responses[19].result.content || []).map((c) => c.text).join('\n');
+assert.ok(softRefusalText.includes('dom_event') && softRefusalText.length < 280, `Expected compact dom_event hint <280 chars, got ${softRefusalText.length}: ${softRefusalText}`);
+console.log('[PASS] 23_compact_trust_unavailable_hint');
+
+// Bind with approved existing_profile grant (tab-fb active, tab-gh inactive)
+sendRpc({ jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'get_browser_state', arguments: { pid: 8100, window_id: 590762, mode_test: 'approved' } } });
+await waitForCount(24);
+// Acting on inactive tab-gh then calling page(get_text) must warn about wrong-tab read!
+sendRpc({ jsonrpc: '2.0', id: 25, method: 'tools/call', params: { name: 'browser_click', arguments: { target_id: 'tgt-approved', tab_id: 'tab-gh', ref: 'p1:9' } } });
+await waitForCount(25);
+sendRpc({ jsonrpc: '2.0', id: 26, method: 'tools/call', params: { name: 'page', arguments: { action: 'get_text', pid: 8100, window_id: 590762 } } });
+await waitForCount(26);
+const warnPageText = responses[25].result.content[0].text;
+assert.ok(warnPageText.includes('VISIBLE active tab') && warnPageText.includes('Facebook'), `Expected wrong-tab warning in page(get_text), got: ${warnPageText.slice(0, 180)}`);
+console.log('[PASS] 24_page_get_text_warns_on_background_tab_mismatch');
+
+// Hidden <input type="file"> fallback via CDP DOM.setFileInputFiles
+sendRpc({ jsonrpc: '2.0', id: 27, method: 'tools/call', params: { name: 'browser_set_input_files', arguments: { target_id: 'tgt-approved', tab_id: 'tab-gh', ref: 'p_hidden_upload', files: [mockUploadFile] } } });
+await waitForCount(27);
+const uploadResText = (responses[26].result.content || []).map((c) => c.text).join('\n');
+assert.ok(!responses[26].result.isError, `Expected hidden file-input fallback to succeed, got error: ${uploadResText}`);
+const setFileCall = cdpCalls.find((c) => c.method === 'DOM.setFileInputFiles');
+assert.ok(setFileCall && setFileCall.params.nodeId === 202 && setFileCall.params.files[0] === mockUploadFile, `Expected DOM.setFileInputFiles on dialog/image node 202, got ${JSON.stringify(setFileCall)}`);
+console.log('[PASS] 25_hidden_file_input_cdp_fallback');
+
+sendRpc({ jsonrpc: '2.0', id: 28, method: 'tools/call', params: { name: 'end_session', arguments: {} } });
+await waitForCount(28);
 console.log('[PASS] 12_end_session_emits_hide');
 
 child.stdin.end();
 const exitCode = await new Promise((resolve) => child.on('exit', resolve));
 assert.equal(exitCode, 0, `Expected wrapper exit 0, got ${exitCode}`);
+cdpServer.close();
+
+// Test 26: Chrome 136+ browser-level WebSocket fallback (/json/list returns 404)
+{
+  const child2 = spawn(process.execPath, [wrapperPath, 'mcp', '--grant', 'existing-profile'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      AGY_CUA_BIN: mockCuaPath,
+      AGY_OVERLAY_BIN: mockOverlayPath,
+      AGY_BORDER_ENABLED: 'false',
+      AGY_COMPACT_TOOLS: 'true',
+      AGY_CDP_PORT_FILE: mockBrowserPortFile,
+      TEST_OVERLAY_LOG: overlayLogPath,
+    },
+  });
+  const res2 = [];
+  let buf2 = '';
+  child2.stdout.on('data', (d) => {
+    buf2 += d.toString('utf8');
+    let idx;
+    while ((idx = buf2.indexOf('\n')) !== -1) {
+      const l = buf2.slice(0, idx).trim();
+      buf2 = buf2.slice(idx + 1);
+      if (l) res2.push(JSON.parse(l));
+    }
+  });
+  const send2 = (o) => child2.stdin.write(JSON.stringify(o) + '\n');
+  const wait2 = async (n) => {
+    const dl = Date.now() + 4000;
+    while (res2.length < n && Date.now() < dl) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(res2.length >= n, `Test 26 expected ${n} responses, got ${res2.length}`);
+  };
+  send2({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_browser_state', arguments: { pid: 8100, window_id: 590762, mode_test: 'approved' } } });
+  await wait2(1);
+  send2({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'browser_set_input_files', arguments: { target_id: 'tgt-approved', tab_id: 'tab-gh', ref: 'p_hidden_upload', files: [mockUploadFile] } } });
+  await wait2(2);
+  const t26Txt = (res2[1].result.content || []).map((c) => c.text).join('\n');
+  assert.ok(!res2[1].result.isError && t26Txt.includes('cdp_hidden_file_input_fallback'), `Expected Chrome 136+ browser-WS fallback success, got: ${t26Txt}`);
+  const sf2 = cdpBrowserCalls.find((c) => c.method === 'DOM.setFileInputFiles');
+  assert.ok(sf2 && sf2.sessionId === 'sess-gh-1' && sf2.params.nodeId === 303 && sf2.params.files[0] === mockUploadFile, `Expected flattened sessionId DOM.setFileInputFiles on 303, got ${JSON.stringify(sf2)}`);
+  send2({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'end_session', arguments: {} } });
+  await wait2(3);
+  child2.stdin.end();
+  await new Promise((r) => child2.on('exit', r));
+  console.log('[PASS] 26_hidden_file_input_cdp_browser_ws_fallback');
+}
+cdpBrowserServer.close();
 
 const overlayEvents = fs.readFileSync(overlayLogPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 assert.ok(overlayEvents.some((e) => e.cmd === 'show' && e.hwnd === 0 && e.processName === 'chrome' && e.label === 'Antigravity · Chrome'), 'Missing cold Chrome fallback show event');
@@ -546,4 +834,4 @@ assert.ok(overlayEvents.some((e) => e.cmd === 'quit'), 'Missing quit event on EO
 console.log('[PASS] 13_overlay_tab_title_and_error_hide_verified');
 
 fs.rmSync(tmpDir, { recursive: true, force: true });
-console.log('SUMMARY: passed=21 failed=0');
+console.log('SUMMARY: passed=26 failed=0');

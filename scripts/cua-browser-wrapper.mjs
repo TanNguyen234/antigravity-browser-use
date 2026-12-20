@@ -243,8 +243,21 @@ const pendingCalls = new Map();
 const pidToHwnd = new Map();
 const targetIdToHwnd = new Map();
 const tabIdToTitle = new Map();
+const tabIdToUrl = new Map();
 const tabIdToActive = new Map();
+const approvedTargets = new Map();
+let activeTabId = '';
+let activeTabTitle = '';
+let lastTargetTabId = '';
 let lastBrowserHwnd = 0;
+
+const MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024;
+const SENSITIVE_HOST_RE = /\b(vietcombank|techcombank|mbbank|acb\b|bidv\b|vietinbank|tpbank|vpbank|sacombank|agribank|hdbank|ocb|vib|shb|seabank|msb|eximbank|timo|cake\.vn|momo\b|zalopay|vnpay|vnpayment|shopeepay|paypal|wise\.com|payoneer|(?:dashboard|checkout|billing)\.stripe\.com|pay\.google\.com|payments\.google\.com|binance|coinbase|kraken|kucoin|bitget|mexc|okx\b|bybit|metamask|phantom\b|rabby\b|trezor|exodus|1password|bitwarden|keepass|lastpass|dashlane|nordpass|protonpass|enpass|roboform|vaultwarden)\b/i;
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg']);
+const MUTATING_TAB_TOOLS = new Set([
+  'browser_navigate', 'browser_click', 'browser_type', 'browser_select',
+  'browser_pointer', 'browser_set_input_files', 'browser_download', 'browser_dialog',
+]);
 
 function toPositiveInt(v) {
   const n = Number(v);
@@ -313,6 +326,7 @@ function handleClientMsg(msg) {
       lruSet(pendingCalls, msg.id, { method: 'tools/call', toolName, args });
     }
     if (toolName === 'end_session') {
+      closeCachedBrowserCdp();
       sendOverlay({ cmd: 'hide' });
       return mutated;
     }
@@ -323,9 +337,9 @@ function handleClientMsg(msg) {
     const isNavigating = toolName === 'browser_navigate';
     if (isNavigating && tabId) {
       tabIdToTitle.delete(tabId);
-      lruSet(tabIdToActive, tabId, true);
-    } else if (browser && tabId && toolName !== 'get_browser_state') {
-      lruSet(tabIdToActive, tabId, true);
+    }
+    if (tabId && MUTATING_TAB_TOOLS.has(toolName)) {
+      lastTargetTabId = tabId;
     }
     const expectedTitle = (!isNavigating && tabId) ? (tabIdToTitle.get(tabId) || '') : '';
     const titleGraceMs = (isNavigating || toolName === 'browser_click' || toolName === 'browser_select') ? 3000 : 0;
@@ -406,20 +420,42 @@ function indexWindowEntry(win) {
 
 function indexTabsFromPayload(obj) {
   if (!obj || typeof obj !== 'object') return;
+  if (typeof obj.target_id === 'string' && obj.endpoint_access_class !== undefined) {
+    const approved = obj.endpoint_access_class === 'existing_profile_approved' && obj.mutation_allowed === true;
+    lruSet(approvedTargets, obj.target_id, approved);
+  }
   if (Array.isArray(obj.tabs)) {
     for (const tab of obj.tabs) {
       if (!tab || typeof tab !== 'object' || typeof tab.tab_id !== 'string') continue;
       const title = cleanTabTitle(tab.title);
       if (title) lruSet(tabIdToTitle, tab.tab_id, title);
-      if (typeof tab.active === 'boolean') lruSet(tabIdToActive, tab.tab_id, tab.active);
+      if (typeof tab.url === 'string' && tab.url.trim()) {
+        lruSet(tabIdToUrl, tab.tab_id, tab.url.trim());
+      }
+      if (typeof tab.active === 'boolean') {
+        lruSet(tabIdToActive, tab.tab_id, tab.active);
+        if (tab.active) {
+          activeTabId = tab.tab_id;
+          activeTabTitle = title || tabIdToTitle.get(tab.tab_id) || '';
+        }
+      }
     }
   }
   const objTitle = typeof obj.title === 'string'
     ? obj.title
     : (obj.page && typeof obj.page === 'object' && typeof obj.page.title === 'string' ? obj.page.title : '');
+  const objUrl = typeof obj.url === 'string'
+    ? obj.url
+    : (obj.page && typeof obj.page === 'object' && typeof obj.page.url === 'string' ? obj.page.url : '');
   if (typeof obj.tab_id === 'string' && objTitle) {
     const title = cleanTabTitle(objTitle);
-    if (title) lruSet(tabIdToTitle, obj.tab_id, title);
+    if (title) {
+      lruSet(tabIdToTitle, obj.tab_id, title);
+      if (obj.tab_id === activeTabId) activeTabTitle = title;
+    }
+  }
+  if (typeof obj.tab_id === 'string' && objUrl && objUrl.trim()) {
+    lruSet(tabIdToUrl, obj.tab_id, objUrl.trim());
   }
 }
 
@@ -492,11 +528,11 @@ function handleServerMsg(msg) {
   pendingCalls.delete(msg.id);
 
   if (pending.method === 'tools/list') {
-    return { kind: 'tools/list' };
+    return { kind: 'tools/list', args: {} };
   }
 
   const { toolName, args } = pending;
-  if (toolName === 'end_session') return { kind: 'tools/call', toolName };
+  if (toolName === 'end_session') return { kind: 'tools/call', toolName, args };
 
   const sc = msg.result && msg.result.structuredContent && typeof msg.result.structuredContent === 'object'
     ? msg.result.structuredContent
@@ -518,12 +554,12 @@ function handleServerMsg(msg) {
         isBrowser: true,
         expectedTitle: tabId ? (tabIdToTitle.get(tabId) || '') : '',
       });
-      return { kind: 'tools/call', toolName };
+      return { kind: 'tools/call', toolName, args, isError: true };
     }
     if (!NO_BORDER_TOOLS.has(toolName)) {
       sendOverlay({ cmd: 'hide' });
     }
-    return { kind: 'tools/call', toolName };
+    return { kind: 'tools/call', toolName, args, isError: true };
   }
 
   const parsedTxt = tryParseJson(txt);
@@ -531,7 +567,7 @@ function handleServerMsg(msg) {
   indexWindowsFromPayload(sc);
   indexWindowsFromPayload(parsedTxt);
 
-  if (NO_BORDER_TOOLS.has(toolName)) return { kind: 'tools/call', toolName };
+  if (NO_BORDER_TOOLS.has(toolName)) return { kind: 'tools/call', toolName, args };
 
   let hwnd = resolveHwndFromArgs(args);
   let pid = toPositiveInt(args && (args.pid || (args.target && args.target.pid)));
@@ -628,7 +664,7 @@ function handleServerMsg(msg) {
       titleGraceMs,
     });
   }
-  return { kind: 'tools/call', toolName };
+  return { kind: 'tools/call', toolName, args };
 }
 
 const ALWAYS_MIRROR_SC_TOOLS = new Set([
@@ -710,10 +746,12 @@ function formatCompactRefLine(item, opts = {}) {
   const isFocusedZoom = Boolean(opts.isFocusedZoom);
   if (!isFocusedZoom && isEditorTokenNoiseRef(item)) return null;
 
-  const nameMax = opts.nameMax ?? 120;
-  const valMax = opts.valMax ?? 80;
-  const ref = String(item.ref || item.id || '').trim();
   const role = String(item.role || item.node || '').trim();
+  const roleLower = role.toLowerCase();
+  const nameMax = opts.nameMax ?? 120;
+  const isFieldRole = roleLower === 'textbox' || roleLower === 'searchbox' || roleLower === 'combobox';
+  const valMax = isFieldRole ? Math.max(opts.valMax ?? 80, opts.fieldValMax ?? 80) : (opts.valMax ?? 80);
+  const ref = String(item.ref || item.id || '').trim();
   const rawName = item.name || item.label || item.text || '';
   const name = typeof rawName === 'string'
     ? rawName.replace(/\s+/g, ' ').replace(/\|/g, '/').trim().slice(0, nameMax)
@@ -754,11 +792,31 @@ function refPriorityTier(item) {
   return 4;
 }
 
+function extractQueryTokens(query) {
+  if (typeof query !== 'string' || !query.trim()) return [];
+  return query
+    .toLowerCase()
+    .split(/[\s|/,:;()\[\]{}]+/)
+    .filter((tok) => tok.length >= 2);
+}
+
 function compactRefBucket(items, usedCharsRef, maxChars, reserveFooter, opts = {}) {
   const kept = [];
   let prunedNoise = 0;
   let omittedBudget = 0;
   const isFocusedZoom = Boolean(opts.isFocusedZoom);
+  const queryTokens = Array.isArray(opts.queryTokens) ? opts.queryTokens : [];
+
+  // Prune unrelated <option> noise during query mode when a dropdown list floods results
+  let optionCount = 0;
+  if (queryTokens.length > 0) {
+    for (const item of items) {
+      if (item && typeof item === 'object' && String(item.role || item.node || '').toLowerCase() === 'option') {
+        optionCount++;
+      }
+    }
+  }
+  const pruneOptions = queryTokens.length > 0 && optionCount > 8;
 
   // Track interactive parent positions per (frame::label) so duplicate child statictext
   // is pruned only when adjacent (within 2 indices) rather than across distant unrelated text.
@@ -785,6 +843,16 @@ function compactRefBucket(items, usedCharsRef, maxChars, reserveFooter, opts = {
   const prioritized = [];
   for (let idx = 0; idx < items.length; idx++) {
     const item = items[idx];
+    if (item && typeof item === 'object' && pruneOptions) {
+      const role = String(item.role || item.node || '').toLowerCase();
+      if (role === 'option') {
+        const rawName = String(item.name || item.label || item.text || '').toLowerCase();
+        if (!queryTokens.some((tok) => rawName.includes(tok))) {
+          prunedNoise++;
+          continue;
+        }
+      }
+    }
     if (item && typeof item === 'object' && !isFocusedZoom) {
       const role = String(item.role || item.node || '').toLowerCase();
       if (role === 'statictext') {
@@ -822,7 +890,7 @@ function compactRefBucket(items, usedCharsRef, maxChars, reserveFooter, opts = {
   return { kept, prunedNoise, omittedBudget };
 }
 
-function compactBrowserSnapshot(sc, maxChars) {
+function compactBrowserSnapshot(sc, maxChars, queryStr = '') {
   const out = {};
   const priorityKeys = [
     'mode', 'target_id', 'tab_id', 'binding_quality', 'mutation_allowed',
@@ -870,19 +938,24 @@ function compactBrowserSnapshot(sc, maxChars) {
 
   const totalItems = (hasRefs ? sc.refs.length : 0) + (hasContentRefs ? sc.content_refs.length : 0);
   const isSubtree = Boolean(sc.snapshot && sc.snapshot.scope === 'subtree');
+  const queryTokens = extractQueryTokens(queryStr);
+  const isQuery = queryTokens.length > 0 || Boolean(sc.snapshot && sc.snapshot.scope === 'query');
   let nameMax = 120;
   let valMax = 80;
+  let fieldValMax = (isQuery || isSubtree) ? 320 : 80;
   let isFocusedZoom = false;
   if (totalItems > 0 && totalItems <= 5) {
     nameMax = Math.min(Math.max(120, Math.floor((maxChars - 1024) / totalItems)), 6000);
     valMax = Math.min(Math.floor(nameMax / 2), 3000);
+    fieldValMax = Math.max(fieldValMax, valMax);
     isFocusedZoom = true;
   } else if (isSubtree && totalItems <= 20) {
     nameMax = 600;
     valMax = 300;
+    fieldValMax = 320;
     isFocusedZoom = true;
   }
-  const refOpts = { nameMax, valMax, isFocusedZoom };
+  const refOpts = { nameMax, valMax, fieldValMax, isFocusedZoom, queryTokens };
 
   const usedCharsRef = { value: JSON.stringify(out).length };
   const reserveFooter = 96;
@@ -915,9 +988,17 @@ function compactBrowserSnapshot(sc, maxChars) {
   return JSON.stringify(out);
 }
 
-function maybeCompactPageContent(msg, toolName) {
+function maybeCompactPageContent(msg, toolName, args) {
   if (toolName !== 'page' || !msg || !msg.result || !Array.isArray(msg.result.content)) return false;
   let changed = false;
+  const mismatchNote = (
+    (!args || args.action === 'get_text') &&
+    lastTargetTabId && activeTabId && lastTargetTabId !== activeTabId &&
+    tabIdToActive.get(lastTargetTabId) === false
+  )
+    ? `[browser-use note: page(get_text) reads the VISIBLE active tab ("${activeTabTitle || activeTabId}"), NOT your background CDP tab ("${tabIdToTitle.get(lastTargetTabId) || lastTargetTabId}"). Use get_browser_state({target_id, tab_id}) instead.]\n\n`
+    : '';
+  let noteApplied = false;
   for (const item of msg.result.content) {
     if (!item || item.type !== 'text' || typeof item.text !== 'string') continue;
     const orig = item.text;
@@ -930,12 +1011,39 @@ function maybeCompactPageContent(msg, toolName) {
       const omitted = cleaned.length - headLen - tailLen;
       cleaned = `${cleaned.slice(0, headLen)}\n\n... [truncated ${omitted} middle chars of ${orig.length} total; head=${headLen}, tail=${tailLen}] ...\n\n${cleaned.slice(-tailLen)}`;
     }
+    if (mismatchNote && !noteApplied) {
+      cleaned = mismatchNote + cleaned;
+      noteApplied = true;
+    }
     if (cleaned !== orig) {
       item.text = cleaned;
       changed = true;
     }
   }
   return changed;
+}
+
+function maybeCompactTrustUnavailable(msg) {
+  if (!msg || !msg.result) return false;
+  const sc = msg.result.structuredContent && typeof msg.result.structuredContent === 'object'
+    ? msg.result.structuredContent
+    : null;
+  const isRefused = Boolean(msg.result.isError) || Boolean(sc && (sc.status === 'refused' || sc.effect === 'refused'));
+  if (!isRefused) return false;
+  const scCode = sc && sc.error && typeof sc.error.code === 'string' ? sc.error.code : '';
+  const refCode = sc && sc.refusal && typeof sc.refusal.code === 'string' ? sc.refusal.code : '';
+  const txt = extractResultText(msg.result);
+  if (scCode !== 'browser_input_trust_unavailable' && refCode !== 'browser_input_trust_unavailable' && !/\bbrowser_input_trust_unavailable\b/i.test(txt)) {
+    return false;
+  }
+  msg.result.content = [{
+    type: 'text',
+    text: 'refused (browser_input_trust_unavailable): target covered or non-trusted. Retry once with input_route: "dom_event" (or scroll / check browser_dialog).',
+  }];
+  if (sc && sc.hint) {
+    delete sc.hint;
+  }
+  return true;
 }
 
 function hasHighValueScFields(sc, existingText) {
@@ -951,8 +1059,9 @@ function hasHighValueScFields(sc, existingText) {
   return false;
 }
 
-function maybeMirrorStructuredContent(msg, toolName) {
-  let changed = maybeCompactPageContent(msg, toolName);
+function maybeMirrorStructuredContent(msg, toolName, args) {
+  if (maybeCompactTrustUnavailable(msg)) return true;
+  let changed = maybeCompactPageContent(msg, toolName, args);
   if (!msg || !msg.result || !msg.result.structuredContent || typeof msg.result.structuredContent !== 'object') {
     return changed;
   }
@@ -968,7 +1077,8 @@ function maybeMirrorStructuredContent(msg, toolName) {
 
   let scJson;
   if (toolName === 'get_browser_state' || Array.isArray(sc.refs) || Array.isArray(sc.content_refs) || Array.isArray(sc.tabs)) {
-    scJson = compactBrowserSnapshot(sc, scMaxChars);
+    const queryStr = args && typeof args.query === 'string' ? args.query : '';
+    scJson = compactBrowserSnapshot(sc, scMaxChars, queryStr);
   } else {
     const sanitized = sanitizeStructuredContent(sc);
     if (!sanitized) return changed;
@@ -992,6 +1102,386 @@ function maybeMirrorStructuredContent(msg, toolName) {
 const stdinDecoder = new StringDecoder('utf8');
 let stdinBuf = '';
 
+function resolveCdpPortFile() {
+  if (process.env.AGY_CDP_PORT_FILE && process.env.AGY_CDP_PORT_FILE.trim()) {
+    return process.env.AGY_CDP_PORT_FILE.trim();
+  }
+  const home = os.homedir();
+  if (process.platform === 'win32') {
+    const localApp = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    return path.join(localApp, 'Google', 'Chrome', 'User Data', 'DevToolsActivePort');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'DevToolsActivePort');
+  }
+  return path.join(home, '.config', 'google-chrome', 'DevToolsActivePort');
+}
+
+function isAllowedUploadOrigin(tabUrl) {
+  if (typeof tabUrl !== 'string' || !tabUrl) return false;
+  try {
+    const u = new URL(tabUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    return !SENSITIVE_HOST_RE.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isLoopbackWsUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'ws:') return false;
+    return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function validateUploadFiles(files) {
+  if (!Array.isArray(files) || files.length === 0) {
+    return { ok: false, reason: 'No files provided.' };
+  }
+  const resolved = [];
+  for (const f of files) {
+    if (typeof f !== 'string' || !f.trim() || !path.isAbsolute(f)) {
+      return { ok: false, reason: `Upload path must be absolute: ${String(f)}` };
+    }
+    try {
+      const st = fs.lstatSync(f);
+      if (!st.isFile()) {
+        return { ok: false, reason: `Upload path must be a regular non-symlink file: ${f}` };
+      }
+      if (st.size > MAX_UPLOAD_FILE_BYTES) {
+        return { ok: false, reason: `Upload file exceeds 50 MB limit: ${f}` };
+      }
+      resolved.push(f);
+    } catch (err) {
+      return { ok: false, reason: `Upload file unreadable: ${f} (${err.message})` };
+    }
+  }
+  return { ok: true, files: resolved };
+}
+
+function acceptMatchesFiles(acceptAttr, files) {
+  const raw = String(acceptAttr || '').trim().toLowerCase();
+  if (!raw) return 0;
+  const tokens = raw.split(',').map((t) => t.trim()).filter(Boolean);
+  if (tokens.length === 0) return 0;
+  const exts = files.map((f) => path.extname(f).toLowerCase());
+  const allMatch = exts.every((ext) => tokens.some((tok) => {
+    if (tok === '*/*') return true;
+    if (tok === 'image/*' && IMAGE_EXTS.has(ext)) return true;
+    if (tok.startsWith('.') && tok === ext) return true;
+    if (ext && tok.endsWith(`/${ext.slice(1)}`)) return true;
+    if (ext === '.jpg' && tok === 'image/jpeg') return true;
+    return false;
+  }));
+  return allMatch ? 2 : -2;
+}
+
+function chooseFileInputCandidate(candidates, files) {
+  const usable = (Array.isArray(candidates) ? candidates : []).filter((c) => c && !c.disabled && Number.isInteger(c.idx));
+  if (usable.length === 0) {
+    return { ok: false, reason: 'No enabled input[type="file"] found on page.', candidates: [] };
+  }
+  const scored = usable.map((c) => {
+    const acceptScore = acceptMatchesFiles(c.accept, files);
+    const dialogScore = c.inDialog ? 2 : 0;
+    return { candidate: c, score: acceptScore + dialogScore, acceptScore };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  const top = scored[0];
+  if (top.acceptScore < 0) {
+    return { ok: false, reason: 'All file inputs reject the requested file extension.', candidates: usable };
+  }
+  if (scored.length > 1 && scored[1].score === top.score) {
+    return { ok: false, reason: `Ambiguous file input (${scored.length} candidates tied at score ${top.score}).`, candidates: usable };
+  }
+  return { ok: true, candidate: top.candidate };
+}
+
+function isHiddenFileInputRefusal(msg, toolName) {
+  if (toolName !== 'browser_set_input_files' || !msg || !msg.result) return false;
+  const sc = msg.result.structuredContent && typeof msg.result.structuredContent === 'object'
+    ? msg.result.structuredContent
+    : null;
+  const isRefused = Boolean(msg.result.isError) || Boolean(sc && sc.status === 'refused');
+  if (!isRefused) return false;
+  const txt = extractResultText(msg.result);
+  const refusalMsg = sc && sc.refusal ? String(sc.refusal.message || '') : '';
+  return /not a file-upload control|not a file input/i.test(`${txt}\n${refusalMsg}`);
+}
+
+const CDP_WS_OPEN_TIMEOUT_MS = Math.max(1000, parseInt(process.env.AGY_CDP_WS_OPEN_TIMEOUT_MS || '45000', 10) || 45000);
+let cachedBrowserCdp = null;
+let cachedJsonListUnsupported = false;
+
+function closeCachedBrowserCdp() {
+  if (!cachedBrowserCdp) return;
+  const conn = cachedBrowserCdp;
+  cachedBrowserCdp = null;
+  for (const entry of conn.pending.values()) {
+    clearTimeout(entry.timer);
+    entry.reject(new Error('CDP WebSocket closed'));
+  }
+  conn.pending.clear();
+  try { conn.ws.close(); } catch { }
+}
+
+async function getOrOpenBrowserCdp(wsUrl) {
+  if (
+    cachedBrowserCdp &&
+    cachedBrowserCdp.wsUrl === wsUrl &&
+    cachedBrowserCdp.ws.readyState === globalThis.WebSocket.OPEN
+  ) {
+    return cachedBrowserCdp;
+  }
+  closeCachedBrowserCdp();
+  const ws = new globalThis.WebSocket(wsUrl);
+  const conn = { wsUrl, ws, nextId: 1, pending: new Map() };
+  ws.addEventListener('message', (event) => {
+    try {
+      const data = JSON.parse(String(event.data));
+      const entry = conn.pending.get(data.id);
+      if (!entry) return;
+      conn.pending.delete(data.id);
+      clearTimeout(entry.timer);
+      if (data.error) entry.reject(new Error(data.error.message || JSON.stringify(data.error)));
+      else entry.resolve(data.result || {});
+    } catch { /* ignore non-JSON frame */ }
+  });
+  const onDrop = () => {
+    if (cachedBrowserCdp === conn) cachedBrowserCdp = null;
+    for (const entry of conn.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('CDP WebSocket closed'));
+    }
+    conn.pending.clear();
+  };
+  ws.addEventListener('close', onDrop);
+  ws.addEventListener('error', onDrop);
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try { ws.close(); } catch { }
+      reject(new Error(`CDP WebSocket open timeout (${CDP_WS_OPEN_TIMEOUT_MS}ms)`));
+    }, CDP_WS_OPEN_TIMEOUT_MS);
+    ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
+    ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('CDP WebSocket connection failed')); }, { once: true });
+  });
+  cachedBrowserCdp = conn;
+  return conn;
+}
+
+async function runCdpHiddenFileUpload(wsUrl, files, opts = {}) {
+  if (typeof globalThis.WebSocket !== 'function') {
+    throw new Error('Node WebSocket API unavailable.');
+  }
+  const browserMode = Boolean(opts.browserMode);
+  const tabUrl = typeof opts.tabUrl === 'string' ? opts.tabUrl : '';
+  const conn = browserMode ? await getOrOpenBrowserCdp(wsUrl) : (() => {
+    const ws = new globalThis.WebSocket(wsUrl);
+    const c = { wsUrl, ws, nextId: 1, pending: new Map(), ephemeral: true };
+    ws.addEventListener('message', (event) => {
+      try {
+        const data = JSON.parse(String(event.data));
+        const entry = c.pending.get(data.id);
+        if (!entry) return;
+        c.pending.delete(data.id);
+        clearTimeout(entry.timer);
+        if (data.error) entry.reject(new Error(data.error.message || JSON.stringify(data.error)));
+        else entry.resolve(data.result || {});
+      } catch { /* ignore non-JSON frame */ }
+    });
+    return c;
+  })();
+
+  let sessionId = '';
+  const send = (method, params = {}, sid = '') => new Promise((resolve, reject) => {
+    const id = conn.nextId++;
+    const timer = setTimeout(() => {
+      conn.pending.delete(id);
+      reject(new Error(`CDP timeout on ${method}`));
+    }, 5000);
+    conn.pending.set(id, { resolve, reject, timer });
+    try {
+      const payload = sid ? { id, method, params, sessionId: sid } : { id, method, params };
+      conn.ws.send(JSON.stringify(payload));
+    } catch (err) {
+      conn.pending.delete(id);
+      clearTimeout(timer);
+      reject(err);
+    }
+  });
+
+  try {
+    if (conn.ephemeral) {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`CDP WebSocket open timeout (${CDP_WS_OPEN_TIMEOUT_MS}ms)`)), CDP_WS_OPEN_TIMEOUT_MS);
+        conn.ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
+        conn.ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('CDP WebSocket connection failed')); }, { once: true });
+      });
+    }
+
+    if (browserMode) {
+      const tRes = await send('Target.getTargets', {});
+      const pages = (Array.isArray(tRes && tRes.targetInfos) ? tRes.targetInfos : []).filter(
+        (t) => t && t.type === 'page' && typeof t.targetId === 'string' && typeof t.url === 'string'
+      );
+      let matches = pages.filter((t) => t.url === tabUrl);
+      if (matches.length === 0) {
+        const norm = tabUrl.replace(/\/+$/, '');
+        matches = pages.filter((t) => t.url.replace(/\/+$/, '') === norm);
+      }
+      if (matches.length !== 1) {
+        return { ok: false, reason: `Expected 1 matching page target for URL, found ${matches.length}.`, candidates: [] };
+      }
+      const attachRes = await send('Target.attachToTarget', { targetId: matches[0].targetId, flatten: true });
+      sessionId = attachRes && typeof attachRes.sessionId === 'string' ? attachRes.sessionId : '';
+      if (!sessionId) {
+        return { ok: false, reason: 'CDP Target.attachToTarget returned no sessionId.', candidates: [] };
+      }
+    }
+
+    const evalRes = await send('Runtime.evaluate', {
+      expression: 'JSON.stringify(Array.from(document.querySelectorAll(\'input[type="file"]\')).map((el, idx) => ({ idx, id: el.id || "", name: el.name || "", accept: el.accept || "", multiple: Boolean(el.multiple), disabled: Boolean(el.disabled), inDialog: Boolean(el.closest(\'[role="dialog"], dialog[open], [aria-modal="true"]\')), formCount: el.form ? 1 : 0 })))',
+      returnByValue: true,
+    }, sessionId);
+    const rawVal = evalRes && evalRes.result ? evalRes.result.value : '[]';
+    const candidates = JSON.parse(typeof rawVal === 'string' ? rawVal : '[]');
+    const picked = chooseFileInputCandidate(candidates, files);
+    if (!picked.ok) {
+      return { ok: false, reason: picked.reason, candidates: picked.candidates };
+    }
+
+    const docRes = await send('DOM.getDocument', { depth: 0 }, sessionId);
+    const rootNodeId = docRes && docRes.root ? docRes.root.nodeId : 0;
+    if (!rootNodeId) return { ok: false, reason: 'CDP DOM.getDocument returned no root nodeId.' };
+
+    const qRes = await send('DOM.querySelectorAll', { nodeId: rootNodeId, selector: 'input[type="file"]' }, sessionId);
+    const nodeIds = Array.isArray(qRes && qRes.nodeIds) ? qRes.nodeIds : [];
+    const targetNodeId = nodeIds[picked.candidate.idx];
+    if (!targetNodeId) {
+      return { ok: false, reason: `CDP querySelectorAll missing nodeId at index ${picked.candidate.idx}.`, candidates };
+    }
+
+    await send('DOM.setFileInputFiles', { nodeId: targetNodeId, files }, sessionId);
+    return { ok: true, node_id: targetNodeId, candidate: picked.candidate };
+  } finally {
+    if (browserMode && sessionId) {
+      try { await send('Target.detachFromTarget', { sessionId }); } catch { }
+    }
+    if (conn.ephemeral) {
+      for (const entry of conn.pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error('CDP WebSocket closed'));
+      }
+      conn.pending.clear();
+      try { conn.ws.close(); } catch { }
+    }
+  }
+}
+
+async function tryHiddenFileInputFallback(msg, info) {
+  if (!isHiddenFileInputRefusal(msg, info.toolName)) return false;
+  const args = info.args || {};
+  const targetId = typeof args.target_id === 'string' ? args.target_id : '';
+  const tabId = typeof args.tab_id === 'string' ? args.tab_id : '';
+  if (!targetId || approvedTargets.get(targetId) !== true) return false;
+
+  const tabUrl = tabId ? (tabIdToUrl.get(tabId) || '') : '';
+  if (!isAllowedUploadOrigin(tabUrl)) return false;
+
+  const fileCheck = validateUploadFiles(args.files);
+  if (!fileCheck.ok) return false;
+
+  const portFile = resolveCdpPortFile();
+  let port = 0;
+  let browserPath = '';
+  try {
+    const lines = fs.readFileSync(portFile, 'utf8').split(/\r?\n/);
+    const firstLine = (lines[0] || '').trim();
+    if (/^\d{1,5}$/.test(firstLine)) {
+      const parsed = parseInt(firstLine, 10);
+      if (parsed >= 1 && parsed <= 65535) port = parsed;
+    }
+    const secondLine = (lines[1] || '').trim();
+    if (/^\/devtools\/browser\/[A-Za-z0-9._-]+$/.test(secondLine)) {
+      browserPath = secondLine;
+    }
+  } catch {
+    return false;
+  }
+  if (!port) return false;
+
+  try {
+    let wsUrl = '';
+    let browserMode = false;
+    if (!cachedJsonListUnsupported) {
+      try {
+        const resp = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) });
+        if (resp.ok) {
+          const targets = await resp.json();
+          const pages = (Array.isArray(targets) ? targets : []).filter(
+            (t) => t && t.type === 'page' && typeof t.webSocketDebuggerUrl === 'string' && isLoopbackWsUrl(t.webSocketDebuggerUrl)
+          );
+          let matches = pages.filter((t) => t.url === tabUrl);
+          if (matches.length === 0) {
+            const norm = tabUrl.replace(/\/+$/, '');
+            matches = pages.filter((t) => typeof t.url === 'string' && t.url.replace(/\/+$/, '') === norm);
+          }
+          if (matches.length === 1) {
+            wsUrl = matches[0].webSocketDebuggerUrl;
+          }
+        } else if (resp.status === 404 && browserPath) {
+          cachedJsonListUnsupported = true;
+        }
+      } catch { /* fall through to Chrome 136+ browser-level WS */ }
+    }
+
+    if (!wsUrl && browserPath) {
+      wsUrl = `ws://127.0.0.1:${port}${browserPath}`;
+      browserMode = true;
+    }
+    if (!wsUrl || !isLoopbackWsUrl(wsUrl)) return false;
+
+    const uploadRes = await runCdpHiddenFileUpload(wsUrl, fileCheck.files, { browserMode, tabUrl });
+    if (!uploadRes.ok) {
+      const note = JSON.stringify({
+        status: 'refused',
+        route: 'cdp_hidden_file_input_fallback',
+        reason: uploadRes.reason,
+        candidates: uploadRes.candidates || [],
+      });
+      msg.result.content = [{ type: 'text', text: note }];
+      msg.result.structuredContent = JSON.parse(note);
+      return true;
+    }
+
+    const okPayload = {
+      status: 'ok',
+      route: 'cdp_hidden_file_input_fallback',
+      node_id: uploadRes.node_id,
+      candidate: uploadRes.candidate,
+      files: fileCheck.files,
+    };
+    delete msg.result.isError;
+    msg.result.content = [{ type: 'text', text: JSON.stringify(okPayload) }];
+    msg.result.structuredContent = okPayload;
+    return true;
+  } catch (err) {
+    const note = JSON.stringify({
+      status: 'refused',
+      route: 'cdp_hidden_file_input_fallback',
+      reason: `CDP fallback error: ${String(err && err.message ? err.message : err).slice(0, 180)}`,
+    });
+    msg.result.content = [{ type: 'text', text: note }];
+    msg.result.structuredContent = JSON.parse(note);
+    return true;
+  }
+}
+
 function forwardClientLine(rawLine) {
   if (!cua.stdin || cua.stdin.destroyed) return;
   const trimmed = rawLine.trim();
@@ -1011,7 +1501,9 @@ function forwardClientLine(rawLine) {
 const stdoutDecoder = new StringDecoder('utf8');
 let stdoutBuf = '';
 
-function forwardServerLine(rawLine) {
+let serverLineQueue = Promise.resolve();
+
+async function forwardServerLineAsync(rawLine) {
   const trimmed = rawLine.trim();
   if (trimmed.startsWith('{')) {
     try {
@@ -1021,13 +1513,23 @@ function forwardServerLine(rawLine) {
         process.stdout.write(JSON.stringify(msg) + '\n');
         return;
       }
-      if (info && info.kind === 'tools/call' && maybeMirrorStructuredContent(msg, info.toolName)) {
-        process.stdout.write(JSON.stringify(msg) + '\n');
-        return;
+      if (info && info.kind === 'tools/call') {
+        if (info.toolName === 'browser_set_input_files' && await tryHiddenFileInputFallback(msg, info)) {
+          process.stdout.write(JSON.stringify(msg) + '\n');
+          return;
+        }
+        if (maybeMirrorStructuredContent(msg, info.toolName, info.args)) {
+          process.stdout.write(JSON.stringify(msg) + '\n');
+          return;
+        }
       }
     } catch { /* fall back to raw pass-through */ }
   }
   process.stdout.write(rawLine + '\n');
+}
+
+function forwardServerLine(rawLine) {
+  serverLineQueue = serverLineQueue.then(() => forwardServerLineAsync(rawLine));
 }
 
 process.stdin.on('data', (chunk) => {
@@ -1065,31 +1567,16 @@ cua.stdout.on('data', (chunk) => {
 cua.stdout.on('end', () => {
   stdoutBuf += stdoutDecoder.end();
   if (stdoutBuf.length > 0) {
-    const trimmed = stdoutBuf.trim();
-    if (trimmed.startsWith('{')) {
-      try {
-        const msg = JSON.parse(trimmed);
-        const info = handleServerMsg(msg);
-        if (info && info.kind === 'tools/list' && maybeCompactToolsList(msg)) {
-          process.stdout.write(JSON.stringify(msg) + '\n');
-          stdoutBuf = '';
-          return;
-        }
-        if (info && info.kind === 'tools/call' && maybeMirrorStructuredContent(msg, info.toolName)) {
-          process.stdout.write(JSON.stringify(msg) + '\n');
-          stdoutBuf = '';
-          return;
-        }
-      } catch { /* pass residual untouched */ }
-    }
-    process.stdout.write(stdoutBuf);
+    const residual = stdoutBuf;
     stdoutBuf = '';
+    forwardServerLine(residual);
   }
 });
 
 function cleanup(exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
+  closeCachedBrowserCdp();
   sendOverlay({ cmd: 'quit' });
   const ovRef = overlay;
   setTimeout(() => {
